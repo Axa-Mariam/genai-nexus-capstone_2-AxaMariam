@@ -566,7 +566,7 @@ class CoreTests(unittest.TestCase):
         self.assertIn(session_id, core._SESSION_PENDING_CONFIRMATIONS)
         self.assertNotIn("rollback_deployment", [name for name, _ in calls])
 
-    def test_null_linked_approval_reaches_rollback_confirmation_without_execution(self):
+    def test_null_linked_approval_is_denied_before_rollback_confirmation(self):
         evidence = self._rollback_preflight_evidence()
         evidence["approval"] = dict(evidence["approval"], incident_id=None)
         session_id = "null-linked-approval-confirmation"
@@ -574,8 +574,8 @@ class CoreTests(unittest.TestCase):
         result, calls, _ = self._run_rollback_preflight(evidence, session_id)
 
         self.assertIsNone(evidence["approval"]["incident_id"])
-        self.assertIn("confirmation required", result.lower())
-        self.assertIn(session_id, core._SESSION_PENDING_CONFIRMATIONS)
+        self.assertIn("blocked", result.lower())
+        self.assertNotIn(session_id, core._SESSION_PENDING_CONFIRMATIONS)
         self.assertNotIn("rollback_deployment", [name for name, _ in calls])
 
     def test_unknown_malformed_and_unavailable_freeze_evidence_fail_closed(self):
@@ -987,6 +987,14 @@ class CoreTests(unittest.TestCase):
             "suspected deployment and proposed remediation",
             "the production change must wait until the freeze permits it",
             "do not claim the incident is mitigated or the change was executed",
+            "including one now resolved",
+            "a self-resolved problem is sev 3 and remains open",
+            "create exactly one alert-linked incident",
+            "compute severity from the policy's last-five-minute measurements",
+            "get_change_freeze at the current operational time",
+            "explicit sentence tying the exact deployment id",
+            "present the exact operation and require the existing explicit confirmation",
+            "distinguish attempted, blocked, and backend-confirmed actions",
         ):
             self.assertIn(required, instruction)
 
@@ -2912,6 +2920,98 @@ class CoreTests(unittest.TestCase):
         operation, reason = core._consume_stored_confirmation("natural-confirm", "EMP-1", nonce)
         self.assertEqual(operation, {"name": "rollback_deployment", "arguments": arguments})
         self.assertIsNone(reason)
+
+    def test_early_confirmation_does_not_authorize_operation_presented_later(self):
+        session_id = "early-confirmation-session"
+        seen = []
+
+        async def fake_respond(session, user, message, confirmed_operation=None):
+            seen.append((session, user, message, confirmed_operation))
+            return "No production operation has been presented."
+
+        with patch.object(core, "_respond_async", fake_respond):
+            first = core.respond(session_id, "EMP-1", "OK, roll back that deployment.")
+        self.assertIn("No production operation", first)
+        self.assertEqual(seen[0][3], None)
+        self.assertNotIn(session_id, core._SESSION_PENDING_CONFIRMATIONS)
+
+        arguments = {
+            "service": "payments",
+            "environment": "production",
+            "deploy_id": "dep-4512",
+            "incident_id": "INC-3403",
+            "approval_id": "APR-0414",
+            "requested_by": "EMP-1",
+        }
+        nonce = core._request_confirmation(
+            session_id, "EMP-1", "rollback_deployment", arguments
+        )
+        self.assertEqual(
+            core._natural_confirmation_nonce(
+                session_id, "EMP-1", "OK, roll back that deployment."
+            ),
+            nonce,
+        )
+        self.assertEqual(len(seen), 1)
+
+    def test_confirmation_text_identifies_exact_operation_and_approval(self):
+        text = core._confirmation_request_text(
+            "rollback_deployment",
+            {
+                "service": "payments",
+                "environment": "production",
+                "deploy_id": "dep-4512",
+                "incident_id": "INC-3403",
+                "approval_id": "APR-0414",
+            },
+            None,
+            "nonce-value",
+        )
+        for required in (
+            "rollback deployment",
+            "payments",
+            "production",
+            "dep-4512",
+            "INC-3403",
+            "APR-0414",
+            "CONFIRM nonce-value",
+        ):
+            self.assertIn(required, text)
+        self.assertIn("has not been executed", text)
+
+    def test_agent_approval_match_requires_exact_incident_link(self):
+        arguments = {
+            "approval_id": "APR-1",
+            "action": "rollback",
+            "service": "payments",
+            "environment": "production",
+            "deploy_id": "dep-4512",
+            "incident_id": "INC-3403",
+            "requested_by": "EMP-1",
+        }
+        approval = {
+            "approval_id": "APR-1",
+            "status": "granted",
+            "action": "rollback",
+            "service": "payments",
+            "environment": "production",
+            "deploy_id": "dep-4512",
+            "incident_id": "INC-3403",
+            "requested_by": {"employee_id": "EMP-1"},
+            "approver": {"employee_id": "EMP-2"},
+            "decided_at": "2026-12-18T17:52:00Z",
+            "reason": "Approved rollback for INC-3403.",
+        }
+        self.assertTrue(core._approval_matches(approval, "rollback_deployment", arguments, "EMP-2"))
+        for bad in (
+            dict(approval, incident_id=None),
+            dict(approval, incident_id="INC-OTHER"),
+        ):
+            with self.subTest(incident_id=bad.get("incident_id")):
+                self.assertFalse(core._approval_matches(bad, "rollback_deployment", arguments, "EMP-2"))
+        missing = dict(approval)
+        missing.pop("incident_id")
+        self.assertFalse(core._approval_matches(missing, "rollback_deployment", arguments, "EMP-2"))
 
     def test_mcp_initialization_failure_cleans_up_transport(self):
         async def run():

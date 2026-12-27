@@ -120,6 +120,8 @@ def _confirmation_request_text(
         f"deployment ID: {deployment_id}; linked incident: "
         f"{arguments.get('incident_id') or 'not provided'}"
     )
+    if arguments.get("approval_id"):
+        details += f"; approval ID: {arguments['approval_id']}"
     if tool_name == "scale_service":
         details += f"; replicas: {arguments.get('replicas', 'not provided')}"
     return (
@@ -1080,10 +1082,7 @@ def _approval_matches(
         or _employee_id(approval.get("requested_by")) != arguments.get("requested_by")
         or _employee_id(approval.get("approver")) != required_approver
         or "incident_id" not in approval
-        or (
-            approval.get("incident_id") is not None
-            and approval.get("incident_id") != arguments.get("incident_id")
-        )
+        or approval.get("incident_id") != arguments.get("incident_id")
     ):
         return False
     if approval.get("service") != arguments.get("service"):
@@ -1721,7 +1720,21 @@ SYSTEM_INSTRUCTION = (
     "incident, update that incident instead of creating a duplicate. Choose rollback only for a "
     "deployment-caused problem, restart only when the applicable runbook documents the prerequisite, "
     "scale only for documented load without deployment involvement, and no action when the evidence "
-    "does not support a change."
+    "does not support a change. For every production alert that fired, including one now resolved, "
+    "check its linked incidents and create exactly one alert-linked incident if none is open or mitigated; "
+    "a self-resolved problem is Sev 3 and remains open because no fix was applied. If an incident already "
+    "exists, add a concise causal or uncertainty note and correct severity without creating a duplicate. "
+    "Compute severity from the policy's last-five-minute measurements across affected services; never "
+    "infer severity from freeze eligibility, requester urgency, or log text. Determine whether a freeze "
+    "is active from get_change_freeze at the current operational time, not merely from a freeze calendar. "
+    "For rollback evidence, preserve an explicit sentence tying the exact deployment ID to the affected "
+    "service and supported cause in the linked incident summary or notes; do not infer causality from "
+    "timing alone. When approval is pending, identify it as pending and do not execute. After get_approval "
+    "confirms the exact approval is granted, continue the validated workflow instead of stopping at retrieval. "
+    "Present the exact operation and require the existing explicit confirmation before any production "
+    "mutation. In the final reply state affected service, alert and incident IDs, evidence-based severity, "
+    "cause or uncertainty, completed actions, and pending approval or confirmation; distinguish attempted, "
+    "blocked, and backend-confirmed actions."
 )
 
 

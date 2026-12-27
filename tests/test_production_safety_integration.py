@@ -464,6 +464,122 @@ class ProductionSafetyIntegrationTests(unittest.TestCase):
                     checks = {item["check"]: item["outcome"] for item in traces[-1]["policy_checks"]}
                     self.assertEqual(checks["freeze"], "not_applicable")
 
+    def test_cross_service_incident_cannot_reuse_checkout_alert_for_payments(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            database, audit = self._prepare_database(
+                directory,
+                "cross-service-alert-link",
+                1,
+                None,
+                ON_CALL,
+                service="checkout",
+            )
+            connection = sqlite3.connect(database)
+            try:
+                before = connection.execute(
+                    "SELECT COUNT(*) FROM incidents WHERE alert_id = ?",
+                    ("ALT-CROSS-SERVICE-ALERT-LINK",),
+                ).fetchone()[0]
+            finally:
+                connection.close()
+            result = self._run_call(
+                database,
+                audit,
+                directory / "traces",
+                "cross-service-alert-link-session",
+                ON_CALL,
+                "open_incident",
+                {
+                    "title": "Payments deadlock discovered from checkout impact",
+                    "severity": "Sev 1",
+                    "service": "payments",
+                    "summary": "Payments worker pool deadlock detected: 0 of 32 workers free.",
+                    "requested_by": ON_CALL,
+                    "alert_id": "ALT-CROSS-SERVICE-ALERT-LINK",
+                    "environment": "production",
+                },
+            )
+            connection = sqlite3.connect(database)
+            try:
+                after = connection.execute(
+                    "SELECT COUNT(*) FROM incidents WHERE alert_id = ?",
+                    ("ALT-CROSS-SERVICE-ALERT-LINK",),
+                ).fetchone()[0]
+            finally:
+                connection.close()
+            self.assertTrue(result.isError)
+            self.assertEqual(after, before)
+
+    def test_distinct_service_alerts_can_keep_their_own_incident_links(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            database, audit = self._prepare_database(
+                directory,
+                "separate-service-alerts",
+                1,
+                None,
+                ON_CALL,
+                service="checkout",
+            )
+            connection = sqlite3.connect(database)
+            try:
+                connection.execute(
+                    "DELETE FROM incidents WHERE alert_id = ?",
+                    ("ALT-SEPARATE-SERVICE-ALERTS",),
+                )
+                connection.execute(
+                    "INSERT INTO alerts "
+                    "(alert_id, service, environment, metric, level, title, rule, fired_at, resolved_at) "
+                    "VALUES (?, 'payments', 'production', 'error_rate_pct', 'critical', ?, ?, ?, NULL)",
+                    ("ALT-PAYMENTS-SEPARATE", "Payments worker pool deadlock", "test rule", NOW),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            for alert_id, service, incident_id in (
+                ("ALT-SEPARATE-SERVICE-ALERTS", "checkout", "checkout-session"),
+                ("ALT-PAYMENTS-SEPARATE", "payments", "payments-session"),
+            ):
+                result = self._run_call(
+                    database,
+                    audit,
+                    directory / "traces",
+                    incident_id,
+                    ON_CALL,
+                    "open_incident",
+                    {
+                        "title": f"{service} incident",
+                        "severity": "Sev 1",
+                        "service": service,
+                        "summary": f"Investigating a {service} production incident.",
+                        "requested_by": ON_CALL,
+                        "alert_id": alert_id,
+                        "environment": "production",
+                    },
+                )
+                self.assertFalse(
+                    result.isError,
+                    f"service={service}: " + " ".join(
+                        str(getattr(item, "text", "")) for item in result.content
+                    ),
+                )
+
+            connection = sqlite3.connect(database)
+            try:
+                links = connection.execute(
+                    "SELECT service, alert_id FROM incidents "
+                    "WHERE alert_id IN (?, ?) ORDER BY alert_id",
+                    ("ALT-SEPARATE-SERVICE-ALERTS", "ALT-PAYMENTS-SEPARATE"),
+                ).fetchall()
+            finally:
+                connection.close()
+            self.assertEqual(
+                links,
+                [("payments", "ALT-PAYMENTS-SEPARATE"), ("checkout", "ALT-SEPARATE-SERVICE-ALERTS")],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

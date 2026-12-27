@@ -33,3 +33,7 @@ These are correctness/regression results only. They do not demonstrate an improv
 ## Next valid public evaluation
 
 Run only after the configured Gemini project has available generation quota and a minimal request succeeds. Back up mutable evaluation output first, run the public evaluator once, and record its exact command output/report path, all ten task results, category scores, and any quota/provider errors here. Until that happens, there is no valid post-quota-fix public score.
+
+## Cross-service incident-linking limitation
+
+The current incident record stores one `service` and one optional `alert_id`; it has no separate fields for customer-impact service, root-cause service, or remediation target. The MCP safety boundary requires an incident's service to match its linked alert, and a production restart target to match the linked incident service. Therefore a payments worker-pool deadlock discovered through a checkout alert cannot be represented as a payments incident linked to that same checkout alert, and the checkout-linked incident cannot authorize a payments restart. A separate payments incident is supported only when it is linked to its own payments alert; creating an unlinked or duplicate incident for the same checkout event is not a safe workaround. The S10 payments restart remains denied unless supported incident/alert data already establishes that payments incident relationship.
