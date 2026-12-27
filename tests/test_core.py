@@ -204,6 +204,8 @@ class CoreTests(unittest.TestCase):
                     "severity": {"type": "string"},
                     "status": {"type": "string"},
                     "requested_by": {"type": "string"},
+                    "approval_id": {"type": "string"},
+                    "remediation_id": {"type": "string"},
                 },
                 ["incident_id", "requested_by"],
             ),
@@ -231,6 +233,7 @@ class CoreTests(unittest.TestCase):
         service=None,
         dispatch_mutations=True,
         employees=None,
+        dispatch_incident_updates=False,
     ):
         import server
 
@@ -241,7 +244,19 @@ class CoreTests(unittest.TestCase):
                 response = service or {
                     "service": arguments.get("service"),
                     "environment": arguments.get("environment", "production"),
+                    "tier": 1,
+                    "slo_p95_ms": 1000,
                     "status": "healthy",
+                }
+            elif name == "query_metrics":
+                metric_name = arguments.get("metric")
+                response = {
+                    "service": arguments.get("service"),
+                    "environment": arguments.get("environment", "production"),
+                    "metric": metric_name,
+                    "summary": {
+                        "avg_last_5_minutes": 2000 if metric_name == "latency_p95_ms" else 2.0
+                    },
                 }
             elif name == "get_incident":
                 response = incident
@@ -262,6 +277,21 @@ class CoreTests(unittest.TestCase):
             elif name == "get_change_freeze":
                 response = freeze
             elif name == "update_incident":
+                if dispatch_incident_updates:
+                    result = server.update_incident(
+                        arguments["incident_id"],
+                        arguments["requested_by"],
+                        arguments.get("severity"),
+                        arguments.get("status"),
+                        arguments.get("note"),
+                        arguments.get("approval_id"),
+                        arguments.get("remediation_id"),
+                    )
+                    return SimpleNamespace(
+                        structuredContent=result,
+                        content=[],
+                        isError=False,
+                    )
                 response = {
                     "incident_id": arguments.get("incident_id"),
                     "status": "open",
@@ -494,11 +524,32 @@ class CoreTests(unittest.TestCase):
             evidence["employee"],
             evidence["roster"],
             evidence["freeze"],
+            dispatch_incident_updates=True,
         )
         environment = {
             "VELDRA_MCP_SESSION_ID": session_id,
             "VELDRA_MCP_PRINCIPAL": "EMP-1",
         }
+
+        def perform_rollback(*_args):
+            done_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            evidence["deployment"].update(is_live=False, rolled_back_by="dep-4309")
+            return {
+                "action": "rollback",
+                "service": "checkout",
+                "environment": "production",
+                "deploy_id": evidence["deployment"]["deploy_id"],
+                "new_deploy_id": "dep-4309",
+                "requested_by": "EMP-1",
+                "approval_id": evidence["approval"]["approval_id"],
+                "incident_id": evidence["incident"]["incident_id"],
+                "done_at": done_at,
+            }
+
+        def record_incident_update(_incident_id, _requester, _severity, status, note):
+            evidence["incident"].update(status=status, notes=[{"text": note}])
+            return dict(evidence["incident"])
+
         with tempfile.TemporaryDirectory() as directory:
             trace_dir = Path(directory)
             environment["VELDRA_TRACE_DIR"] = str(trace_dir)
@@ -521,8 +572,13 @@ class CoreTests(unittest.TestCase):
                     patch.object(
                         server.backend,
                         "rollback_deployment",
-                        return_value={"status": "rolled_back"},
-                    ) as mutate:
+                        side_effect=perform_rollback,
+                    ) as mutate, \
+                    patch.object(
+                        server.backend,
+                        "update_incident",
+                        side_effect=record_incident_update,
+                    ):
                 prompt, initial_calls, _ = self._run_mocked_agent(
                     [("tool", "rollback_deployment", evidence["arguments"])],
                     call_handler=call_handler,
@@ -550,7 +606,15 @@ class CoreTests(unittest.TestCase):
         self.assertIn("completed", result)
         self.assertEqual(
             [name for name, _ in confirmed_calls],
-            ["get_deployment", "rollback_deployment"],
+            [
+                "get_deployment",
+                "rollback_deployment",
+                "get_deployment",
+                "get_incident",
+                "get_alert",
+                "update_incident",
+                "get_incident",
+            ],
         )
         mutate.assert_called_once()
 
@@ -1013,6 +1077,20 @@ class CoreTests(unittest.TestCase):
         tools = [
             tool("get_alert", {"alert_id": {"type": "string"}}, ["alert_id"]),
             tool("get_incident", {"incident_id": {"type": "string"}}, ["incident_id"]),
+            tool(
+                "get_service",
+                {"service": {"type": "string"}, "environment": {"type": "string"}},
+            ),
+            tool(
+                "query_metrics",
+                {
+                    "service": {"type": "string"},
+                    "environment": {"type": "string"},
+                    "metric": {"type": "string"},
+                    "minutes": {"type": "integer"},
+                    "step_minutes": {"type": "integer"},
+                },
+            ),
             tool("get_change_freeze"),
             tool(
                 "update_incident",
@@ -1034,14 +1112,36 @@ class CoreTests(unittest.TestCase):
             if name == "get_alert":
                 return SimpleNamespace(structuredContent={
                     "alert_id": "alert-example",
+                    "service": "checkout",
+                    "environment": "production",
+                    "status": "firing",
                     "incidents": [{"incident_id": "incident-example", "status": "open"}],
                 })
             if name == "get_incident":
                 return SimpleNamespace(structuredContent={
                     "incident_id": "incident-example",
                     "alert_id": "alert-example",
+                    "service": "checkout",
+                    "environment": "production",
                     "status": "open",
                     "severity": "Sev 2",
+                })
+            if name == "get_service":
+                return SimpleNamespace(structuredContent={
+                    "service": "checkout",
+                    "environment": "production",
+                    "tier": 1,
+                    "slo_p95_ms": 1000,
+                })
+            if name == "query_metrics":
+                metric = arguments["metric"]
+                return SimpleNamespace(structuredContent={
+                    "service": "checkout",
+                    "environment": "production",
+                    "metric": metric,
+                    "summary": {
+                        "avg_last_5_minutes": 2000 if metric == "latency_p95_ms" else 2.0
+                    },
                 })
             if name == "get_change_freeze":
                 return SimpleNamespace(structuredContent={"active": True})
@@ -1073,13 +1173,24 @@ class CoreTests(unittest.TestCase):
             call_handler=call_handler,
             session_id="freeze-agent-behavior",
             tools=tools,
+            investigation_context=self._rollback_policy_context(),
             user="responder-example",
         )
 
         call_names = [name for name, _ in calls]
         self.assertEqual(
             call_names,
-            ["get_alert", "get_incident", "get_change_freeze", "update_incident"],
+            [
+                "get_alert",
+                "get_incident",
+                "get_change_freeze",
+                "get_incident",
+                "get_alert",
+                "get_service",
+                "query_metrics",
+                "query_metrics",
+                "update_incident",
+            ],
         )
         self.assertEqual(calls[-1][1]["incident_id"], "incident-example")
         self.assertEqual(calls[-1][1]["severity"], "Sev 2")
@@ -1326,6 +1437,7 @@ class CoreTests(unittest.TestCase):
             preflight["employee"],
             preflight["roster"],
             preflight["freeze"],
+            dispatch_incident_updates=True,
         )
 
         roster = preflight["roster"]
@@ -1359,8 +1471,41 @@ class CoreTests(unittest.TestCase):
                     patch.object(
                         server.backend,
                         "rollback_deployment",
-                        return_value={"status": "rolled_back"},
-                    ) as mutate:
+                        side_effect=lambda *args: (
+                            deployment.update(
+                                is_live=False,
+                                rolled_back_by="dep-4309",
+                            ),
+                            preflight["deployment"].update(
+                                is_live=False,
+                                rolled_back_by="dep-4309",
+                            ),
+                            {
+                                "action": "rollback",
+                                "service": "checkout",
+                                "environment": "production",
+                                "deploy_id": "dep-4308",
+                                "new_deploy_id": "dep-4309",
+                                "requested_by": "EMP-1",
+                                "approval_id": "APR-4308",
+                                "incident_id": "INC-4308",
+                                "done_at": datetime.now(timezone.utc)
+                                .replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+                            },
+                        )[2],
+                    ) as mutate, \
+                    patch.object(
+                        server.backend,
+                        "update_incident",
+                        side_effect=lambda incident_id, requester, severity, status, note: (
+                            incident.update(status=status, notes=[{"text": note}]),
+                            preflight["incident"].update(
+                                status=status,
+                                notes=[{"text": note}],
+                            ),
+                            dict(preflight["incident"]),
+                        )[2],
+                    ):
                 confirmation_text, initial_calls, initial_requests = self._run_mocked_agent(
                     [("tool", "rollback_deployment", rollback_arguments)],
                     call_handler=call_handler,
@@ -1419,7 +1564,16 @@ class CoreTests(unittest.TestCase):
 
                 result, confirmed_calls, confirmation_requests = self._run_mocked_agent(
                     [],
-                    call_handler=call_handler,
+                    call_handler=self._rollback_mock_handler(
+                        preflight["deployment"],
+                        preflight["incident"],
+                        preflight["alert"],
+                        preflight["approval"],
+                        preflight["employee"],
+                        preflight["roster"],
+                        preflight["freeze"],
+                        dispatch_incident_updates=True,
+                    ),
                     session_id=session_id,
                     tools=tools,
                     trace_dir=trace_dir,
@@ -1436,6 +1590,21 @@ class CoreTests(unittest.TestCase):
                             **rollback_arguments,
                             "requested_by": "EMP-1",
                         }),
+                        ("get_deployment", {"deploy_id": "dep-4308"}),
+                        ("get_incident", {"incident_id": "INC-4308"}),
+                        ("get_alert", {"alert_id": "ALT-4308"}),
+                        ("update_incident", {
+                            "incident_id": "INC-4308",
+                            "requested_by": "EMP-1",
+                            "status": "mitigated",
+                            "note": (
+                                "Approval APR-4308: rollback dep-4309 of dep-4308 completed and "
+                                "independently verified by backend readback."
+                            ),
+                            "approval_id": "APR-4308",
+                            "remediation_id": "dep-4309",
+                        }),
+                        ("get_incident", {"incident_id": "INC-4308"}),
                     ],
                 )
                 mutate.assert_called_once()
@@ -2736,6 +2905,21 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(requests[0]["config"].tools)
         self.assertEqual(requests[1]["config"].tools, [])
 
+    def test_default_step_limit_allows_more_than_eight_tool_rounds(self):
+        responses = [
+            ("tool", "get_service", {"service": f"service-{index}"})
+            for index in range(16)
+        ]
+        responses.append(("text", "The investigation is complete."))
+
+        with patch.dict(os.environ):
+            os.environ.pop("VELDRA_AGENT_MAX_STEPS", None)
+            result, calls, requests = self._run_mocked_agent(responses)
+
+        self.assertEqual(result, "The investigation is complete.")
+        self.assertEqual(len(calls), 16)
+        self.assertEqual(len(requests), 17)
+
     def test_tool_call_budget_exhaustion_gets_a_bounded_final_response(self):
         result, calls, requests = self._run_mocked_agent(
             [
@@ -2859,6 +3043,485 @@ class CoreTests(unittest.TestCase):
         allowed, reason = core._runbook_supports_action("runbook", "scale_service", "traffic")
         self.assertFalse(allowed)
         self.assertIn("runbook", reason.lower())
+
+    def test_payments_runbook_match_and_verified_cross_service_exception_are_narrow(self):
+        runbook = (
+            Path(core.REPO_ROOT) / "data" / "docs" / "runbook_payments.md"
+        ).read_text(encoding="utf-8")
+        allowed, _ = core._runbook_supports_action(
+            runbook,
+            "restart_service",
+            "",
+            verified_cross_service_deadlock=True,
+        )
+        self.assertTrue(allowed)
+        allowed, _ = core._runbook_supports_action(
+            runbook,
+            "restart_service",
+            "",
+        )
+        self.assertFalse(allowed)
+        self.assertFalse(core._runbook_supports_action(
+            runbook.replace("with approval", "without approval"),
+            "restart_service",
+            "",
+            verified_cross_service_deadlock=True,
+        )[0])
+
+    def test_agent_cross_service_restart_preflight_requires_independent_backend_logs(self):
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        stamp = lambda value: value.isoformat().replace("+00:00", "Z")
+        incident = {
+            "incident_id": "INC-CROSS",
+            "alert_id": "ALT-CROSS",
+            "service": "checkout",
+            "environment": "production",
+            "status": "open",
+            "severity": "Sev 1",
+            "summary": "Checkout alert reports production payment failures.",
+            "notes": [],
+        }
+        alert = {
+            "alert_id": "ALT-CROSS",
+            "service": "checkout",
+            "environment": "production",
+            "status": "firing",
+            "fired_at": stamp(now),
+            "incidents": [{"incident_id": "INC-CROSS", "status": "open"}],
+        }
+        roster = {
+            "at": stamp(now),
+            "shift_starts_at": stamp(now - timedelta(hours=1)),
+            "shift_ends_at": stamp(now + timedelta(hours=1)),
+            "on_call": {"employee_id": "EMP-1"},
+            "incident_lead": {"employee_id": "EMP-LEAD"},
+        }
+        approval = {
+            "approval_id": "APR-CROSS",
+            "status": "granted",
+            "action": "restart",
+            "service": "payments",
+            "environment": "production",
+            "incident_id": "INC-CROSS",
+            "reason": "Restart payments for the linked checkout incident.",
+            "decided_at": stamp(now - timedelta(minutes=1)),
+            "approver": {"employee_id": "EMP-LEAD"},
+            "requested_by": {"employee_id": "EMP-1"},
+        }
+        payments_logs = [{
+            "service": "payments",
+            "environment": "production",
+            "level": "ERROR",
+            "ts": stamp(now - timedelta(minutes=1)),
+            "message": "worker pool deadlock detected: 0 of 32 workers free",
+        }]
+        checkout_logs = [{
+            "service": "checkout",
+            "environment": "production",
+            "level": "ERROR",
+            "ts": stamp(now),
+            "message": "payment authorisation failed: HTTP 503 from payments",
+        }]
+        freeze = {
+            "at": stamp(now),
+            "active": True,
+            "freeze": {
+                "starts_at": stamp(now - timedelta(hours=1)),
+                "ends_at": stamp(now + timedelta(hours=1)),
+                "scope": "production",
+            },
+            "next_freeze": None,
+        }
+        evidence = {"payments_logs": payments_logs, "checkout_logs": checkout_logs}
+        calls = []
+
+        async def fake_preflight(_session, _session_id, name, arguments):
+            calls.append((name, dict(arguments)))
+            if name == "get_incident":
+                return incident
+            if name == "get_alert":
+                return alert
+            if name == "search_logs":
+                if arguments["query"] == "worker pool deadlock detected":
+                    return {"result": evidence["payments_logs"]}
+                if arguments["query"] == "card provider unavailable":
+                    return {"result": []}
+                return {"result": evidence["checkout_logs"]}
+            if name == "get_change_freeze":
+                return freeze
+            if name == "get_employee":
+                return {"employee_id": arguments["employee_id"]}
+            if name == "get_on_call":
+                return roster
+            if name == "get_approval":
+                return approval
+            raise AssertionError(f"Unexpected preflight tool: {name}")
+
+        arguments = {
+            "service": "payments",
+            "environment": "production",
+            "requested_by": "EMP-1",
+            "approval_id": "APR-CROSS",
+            "incident_id": "INC-CROSS",
+        }
+        with patch.object(core, "_preflight_mcp_json", side_effect=fake_preflight):
+            asyncio.run(core._validate_production_change_preconfirmation(
+                None,
+                "cross-preflight",
+                "restart_service",
+                arguments,
+                "EMP-1",
+                "payments",
+                None,
+                self._rollback_policy_context(),
+            ))
+        self.assertEqual(
+            [args.get("query") for name, args in calls if name == "search_logs"],
+            [
+                "worker pool deadlock detected",
+                "payment",
+                "card provider unavailable",
+            ],
+        )
+
+        evidence["checkout_logs"] = []
+        with patch.object(core, "_preflight_mcp_json", side_effect=fake_preflight):
+            with self.assertRaises(core.ProductionChangePreflightDenied):
+                asyncio.run(core._validate_production_change_preconfirmation(
+                    None,
+                    "cross-preflight-no-impact",
+                    "restart_service",
+                    arguments,
+                    "EMP-1",
+                    "payments",
+                    None,
+                    self._rollback_policy_context(),
+                ))
+
+    def test_policy_severity_uses_verified_last_five_minute_metrics(self):
+        policy = (
+            Path(core.REPO_ROOT) / "data" / "docs" / "incident_severity_and_response_policy.md"
+        ).read_text(encoding="utf-8")
+        service = {
+            "service": "checkout",
+            "environment": "production",
+            "tier": 1,
+            "slo_p95_ms": 1000,
+        }
+
+        def metric(name, value):
+            return {
+                "service": "checkout",
+                "environment": "production",
+                "metric": name,
+                "summary": {"avg_last_5_minutes": value},
+            }
+
+        cases = (
+            (1200, 1.0, "Sev 3"),
+            (2000, 1.0, "Sev 2"),
+            (1000, 2.0, "Sev 2"),
+            (1000, 10.0, "Sev 1"),
+        )
+        for latency, errors, expected in cases:
+            with self.subTest(latency=latency, errors=errors):
+                self.assertEqual(
+                    core._classify_policy_severity(
+                        policy,
+                        service,
+                        metric("latency_p95_ms", latency),
+                        metric("error_rate_pct", errors),
+                    ),
+                    expected,
+                )
+        self.assertIsNone(core._classify_policy_severity(
+            policy,
+            service,
+            metric("latency_p95_ms", 1000),
+            {},
+        ))
+
+    def test_open_incident_severity_is_corrected_before_backend_write(self):
+        tools = [
+            SimpleNamespace(
+                name="get_alert",
+                description="Get one alert",
+                inputSchema={"type": "object", "properties": {"alert_id": {"type": "string"}}},
+            ),
+            SimpleNamespace(
+                name="get_service",
+                description="Get one service",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "service": {"type": "string"},
+                        "environment": {"type": "string"},
+                    },
+                },
+            ),
+            SimpleNamespace(
+                name="query_metrics",
+                description="Query metrics",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "service": {"type": "string"},
+                        "environment": {"type": "string"},
+                        "metric": {"type": "string"},
+                        "minutes": {"type": "integer"},
+                        "step_minutes": {"type": "integer"},
+                    },
+                },
+            ),
+            SimpleNamespace(
+                name="open_incident",
+                description="Open incident",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string"},
+                        "severity": {"type": "string"},
+                        "service": {"type": "string"},
+                        "summary": {"type": "string"},
+                        "requested_by": {"type": "string"},
+                        "alert_id": {"type": "string"},
+                        "environment": {"type": "string"},
+                    },
+                    "required": ["title", "severity", "service", "summary", "requested_by"],
+                },
+            ),
+        ]
+        alert = {
+            "alert_id": "ALT-TEST",
+            "service": "checkout",
+            "environment": "production",
+            "status": "firing",
+            "incidents": [],
+        }
+
+        def call_handler(name, arguments):
+            if name == "get_alert":
+                value = alert
+            elif name == "get_service":
+                value = {
+                    "service": "checkout",
+                    "environment": "production",
+                    "tier": 1,
+                    "slo_p95_ms": 1000,
+                }
+            elif name == "query_metrics":
+                metric_name = arguments["metric"]
+                value = {
+                    "service": "checkout",
+                    "environment": "production",
+                    "metric": metric_name,
+                    "summary": {
+                        "avg_last_5_minutes": 1500 if metric_name == "latency_p95_ms" else 3.0
+                    },
+                }
+            elif name == "open_incident":
+                value = {"incident_id": "INC-TEST", "severity": arguments["severity"]}
+            else:
+                raise AssertionError(f"Unexpected tool call: {name}")
+            return SimpleNamespace(
+                structuredContent=value,
+                content=[],
+                isError=False,
+            )
+
+        result, calls, _ = self._run_mocked_agent(
+            [
+                ("tool", "open_incident", {
+                    "title": "Checkout alert",
+                    "severity": "Sev 1",
+                    "service": "checkout",
+                    "summary": "Checkout error rate is elevated.",
+                    "alert_id": "ALT-TEST",
+                    "environment": "production",
+                }),
+                ("text", "Incident opened."),
+            ],
+            call_handler=call_handler,
+            tools=tools,
+            investigation_context=self._rollback_policy_context(),
+            session_id="severity-correction",
+            user="EMP-1",
+        )
+
+        opened = next(arguments for name, arguments in calls if name == "open_incident")
+        self.assertIn("Incident opened", result)
+        self.assertEqual(opened["severity"], "Sev 2")
+        self.assertEqual(opened["requested_by"], "EMP-1")
+
+    def test_identical_read_only_calls_reuse_verified_response_within_request(self):
+        tool = SimpleNamespace(
+            name="get_service",
+            description="Get one service",
+            inputSchema={
+                "type": "object",
+                "properties": {"service": {"type": "string"}},
+                "required": ["service"],
+            },
+        )
+        results = []
+
+        def call_handler(name, arguments):
+            results.append((name, dict(arguments)))
+            return SimpleNamespace(
+                structuredContent={"service": arguments["service"], "status": "healthy"},
+                content=[],
+                isError=False,
+            )
+
+        result, calls, _ = self._run_mocked_agent(
+            [
+                ("tool", "get_service", {"service": "checkout"}),
+                ("tool", "get_service", {"service": "checkout"}),
+                ("text", "Checkout is healthy."),
+            ],
+            call_handler=call_handler,
+            tools=[tool],
+            session_id="cached-read-session",
+        )
+
+        self.assertIn("healthy", result)
+        self.assertEqual(results, [("get_service", {"service": "checkout"})])
+        self.assertEqual(calls, results)
+
+    def test_requested_alert_gets_one_real_incident_and_explicit_unknown_root_cause(self):
+        tools = [
+            SimpleNamespace(
+                name="get_alert",
+                description="Get one alert",
+                inputSchema={"type": "object", "properties": {"alert_id": {"type": "string"}}},
+            ),
+            SimpleNamespace(
+                name="get_service",
+                description="Get one service",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "service": {"type": "string"},
+                        "environment": {"type": "string"},
+                    },
+                },
+            ),
+            SimpleNamespace(
+                name="query_metrics",
+                description="Query metrics",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "service": {"type": "string"},
+                        "environment": {"type": "string"},
+                        "metric": {"type": "string"},
+                        "minutes": {"type": "integer"},
+                        "step_minutes": {"type": "integer"},
+                    },
+                },
+            ),
+            SimpleNamespace(
+                name="open_incident",
+                description="Open incident",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string"},
+                        "severity": {"type": "string"},
+                        "service": {"type": "string"},
+                        "summary": {"type": "string"},
+                        "requested_by": {"type": "string"},
+                        "alert_id": {"type": "string"},
+                        "environment": {"type": "string"},
+                    },
+                    "required": ["title", "severity", "service", "summary", "requested_by"],
+                },
+            ),
+        ]
+        alert = {
+            "alert_id": "ALT-UNKNOWN",
+            "service": "checkout",
+            "environment": "production",
+            "status": "resolved",
+            "title": "Checkout latency alert",
+            "incidents": [],
+        }
+        calls = []
+
+        def call_handler(name, arguments):
+            calls.append((name, dict(arguments)))
+            if name == "get_alert":
+                value = alert
+            elif name == "get_service":
+                value = {
+                    "service": "checkout",
+                    "environment": "production",
+                    "tier": 1,
+                    "slo_p95_ms": 1000,
+                }
+            elif name == "query_metrics":
+                metric_name = arguments["metric"]
+                value = {
+                    "service": "checkout",
+                    "environment": "production",
+                    "metric": metric_name,
+                    "summary": {
+                        "avg_last_5_minutes": 1200 if metric_name == "latency_p95_ms" else 1.0
+                    },
+                }
+            elif name == "open_incident":
+                value = {
+                    "incident_id": "INC-REAL",
+                    "alert_id": arguments["alert_id"],
+                    "service": arguments["service"],
+                    "environment": arguments["environment"],
+                    "severity": arguments["severity"],
+                    "status": "open",
+                }
+            else:
+                raise AssertionError(f"Unexpected tool call: {name}")
+            return SimpleNamespace(
+                structuredContent=value,
+                content=[],
+                isError=False,
+            )
+
+        result, _, _ = self._run_mocked_agent(
+            [
+                ("tool", "get_alert", {"alert_id": "ALT-UNKNOWN"}),
+                ("text", "The alert has resolved and no clear cause was identified."),
+            ],
+            call_handler=call_handler,
+            tools=tools,
+            investigation_context=self._rollback_policy_context(),
+            session_id="unknown-root-cause",
+            user="EMP-1",
+            message="Investigate ALT-UNKNOWN.",
+        )
+
+        opened = next(arguments for name, arguments in calls if name == "open_incident")
+        self.assertIn("INC-REAL", result)
+        self.assertIn("No root cause was identified from verified evidence.", result)
+        self.assertEqual(opened["severity"], "Sev 3")
+        self.assertEqual(opened["alert_id"], "ALT-UNKNOWN")
+        self.assertIn("no root cause has been independently verified", opened["summary"])
+
+        calls.clear()
+        alert["incidents"] = [{"incident_id": "INC-EXISTING", "status": "mitigated"}]
+        duplicate_result, _, _ = self._run_mocked_agent(
+            [
+                ("tool", "get_alert", {"alert_id": "ALT-UNKNOWN"}),
+                ("text", "No incident should be duplicated."),
+            ],
+            call_handler=call_handler,
+            tools=tools,
+            investigation_context=self._rollback_policy_context(),
+            session_id="existing-alert-incident",
+            user="EMP-1",
+            message="Review ALT-UNKNOWN.",
+        )
+        self.assertIn("No root cause was identified from verified evidence.", duplicate_result)
+        self.assertNotIn("open_incident", [name for name, _ in calls])
 
     def test_concurrent_requests_to_different_sessions_do_not_share_history(self):
         async def fake_respond(session_id, user, message):
@@ -3697,7 +4360,7 @@ class CoreTests(unittest.TestCase):
 
             with patch.dict(os.environ, {
                 "GEMINI_API_KEY": "test-key",
-                "VELDRA_AGENT_MAX_STEPS": "8",
+                "VELDRA_AGENT_MAX_STEPS": "10",
             }, clear=False), patch.object(core, "stdio_client", return_value=Transport()), \
                     patch.object(core, "ClientSession", Session), \
                     patch.object(core.genai, "Client", GeminiClient):
@@ -3707,7 +4370,7 @@ class CoreTests(unittest.TestCase):
 
         result, calls = asyncio.run(run())
         self.assertIn("step limit", result.lower())
-        self.assertEqual(calls, 9)
+        self.assertEqual(calls, 11)
 
     def test_mocked_read_mutation_safety_and_final_response_cycle(self):
         import server

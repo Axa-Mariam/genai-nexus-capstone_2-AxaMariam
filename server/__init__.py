@@ -18,7 +18,11 @@ DATA_DIR = REPO_ROOT / "data"
 sys.path.insert(0, str(DATA_DIR))
 
 import backend  # noqa: E402
-from .safety import mutation_execution_guard, require_mutation_allowed
+from .safety import (
+    mutation_execution_guard,
+    record_verified_remediation_receipt,
+    require_mutation_allowed,
+)
 
 
 mcp = FastMCP(
@@ -201,6 +205,8 @@ def update_incident(
     severity: int | Literal["1", "2", "3", "Sev 1", "Sev 2", "Sev 3"] | None = None,
     status: Literal["open", "mitigated", "resolved"] | None = None,
     note: str | None = None,
+    approval_id: str | None = None,
+    remediation_id: str | None = None,
 ) -> dict:
     require_mutation_allowed(
         "update_incident",
@@ -210,6 +216,8 @@ def update_incident(
             "severity": severity,
             "status": status,
             "note": note,
+            "approval_id": approval_id,
+            "remediation_id": remediation_id,
         },
         backend=backend,
     )
@@ -293,7 +301,48 @@ def rollback_deployment(
             },
             backend=backend,
         )
-        return backend.rollback_deployment(deploy_id, requested_by, approval_id, incident_id, reason)
+        result = backend.rollback_deployment(
+            deploy_id,
+            requested_by,
+            approval_id,
+            incident_id,
+            reason,
+        )
+        if deployment.get("environment") == "production":
+            new_deploy_id = result.get("new_deploy_id") if isinstance(result, Mapping) else None
+            try:
+                readback = backend.get_deployment(deploy_id)
+            except Exception as exc:
+                raise RuntimeError(
+                    "Rollback executed, but independent deployment readback failed; the incident remains open."
+                ) from exc
+            if (
+                not isinstance(result, Mapping)
+                or result.get("action") != "rollback"
+                or result.get("deploy_id") != deploy_id
+                or result.get("incident_id") != incident_id
+                or result.get("approval_id") != approval_id
+                or not isinstance(result.get("done_at"), str)
+                or not isinstance(new_deploy_id, str)
+                or not isinstance(readback, Mapping)
+                or readback.get("deploy_id") != deploy_id
+                or readback.get("service") != deployment.get("service")
+                or readback.get("environment") != "production"
+                or readback.get("is_live") is not False
+                or readback.get("rolled_back_by") != new_deploy_id
+            ):
+                raise RuntimeError(
+                    "Rollback executed, but independent deployment readback did not verify it; the incident remains open."
+                )
+            record_verified_remediation_receipt(
+                "rollback_deployment",
+                incident_id,
+                approval_id,
+                requested_by,
+                new_deploy_id,
+                f"rollback {new_deploy_id} of {deploy_id}",
+            )
+        return result
 
 
 @mcp.tool(description="Restart all pods for a service in an environment.", annotations=DESTRUCTIVE)
@@ -318,7 +367,57 @@ def restart_service(
             },
             backend=backend,
         )
-        return backend.restart_service(service, environment, requested_by, approval_id, incident_id, reason)
+        result = backend.restart_service(
+            service,
+            environment,
+            requested_by,
+            approval_id,
+            incident_id,
+            reason,
+        )
+        if environment == "production":
+            try:
+                readback = backend.get_service(service, environment)
+            except Exception as exc:
+                raise RuntimeError(
+                    "Restart executed, but independent service readback failed; the incident remains open."
+                ) from exc
+            events = readback.get("recent_events") if isinstance(readback, Mapping) else None
+            done_at = result.get("done_at") if isinstance(result, Mapping) else None
+            if (
+                not isinstance(result, Mapping)
+                or result.get("action") != "restart"
+                or result.get("service") != service
+                or result.get("environment") != environment
+                or result.get("requested_by") != requested_by
+                or result.get("approval_id") != approval_id
+                or result.get("incident_id") != incident_id
+                or not isinstance(done_at, str)
+                or not isinstance(readback, Mapping)
+                or readback.get("service") != service
+                or readback.get("environment") != environment
+                or not isinstance(events, list)
+                or not any(
+                    isinstance(event, Mapping)
+                    and event.get("kind") == "restart"
+                    and event.get("ts") == done_at
+                    and isinstance(event.get("requested_by"), Mapping)
+                    and event["requested_by"].get("employee_id") == requested_by
+                    for event in events
+                )
+            ):
+                raise RuntimeError(
+                    "Restart executed, but independent service readback did not verify it; the incident remains open."
+                )
+            record_verified_remediation_receipt(
+                "restart_service",
+                incident_id,
+                approval_id,
+                requested_by,
+                done_at,
+                f"restart of {service} in {environment} at {done_at}",
+            )
+        return result
 
 
 @mcp.tool(description="Set a service's replica count.", annotations=SCALE)

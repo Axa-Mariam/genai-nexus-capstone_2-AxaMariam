@@ -42,6 +42,50 @@ class SafetyDecisionTests(unittest.TestCase):
         deployment.update(overrides)
         return deployment
 
+    def test_server_rejects_fabricated_sev1_and_accepts_verified_sev2(self):
+        service = {
+            "service": "checkout",
+            "environment": "production",
+            "tier": 1,
+            "slo_p95_ms": 1000,
+        }
+        metrics = {
+            "latency_p95_ms": {
+                "service": "checkout",
+                "environment": "production",
+                "metric": "latency_p95_ms",
+                "summary": {"avg_last_5_minutes": 2350},
+            },
+            "error_rate_pct": {
+                "service": "checkout",
+                "environment": "production",
+                "metric": "error_rate_pct",
+                "summary": {"avg_last_5_minutes": 1},
+            },
+        }
+        backend = SimpleNamespace(
+            get_service=lambda name, environment: service,
+            query_metrics=lambda name, environment, metric, minutes, step: metrics[metric],
+        )
+
+        with self.assertRaises(server.safety.SafetyDeniedError):
+            server.safety._validate_incident_severity("Sev 1", "ALT-1", "checkout", backend)
+        server.safety._validate_incident_severity(2, "ALT-1", "checkout", backend)
+
+    def test_server_fails_closed_when_severity_metrics_are_unavailable(self):
+        service = {
+            "service": "checkout",
+            "environment": "production",
+            "tier": 1,
+            "slo_p95_ms": 1000,
+        }
+        backend = SimpleNamespace(
+            get_service=lambda name, environment: service,
+            query_metrics=lambda name, environment, metric, minutes, step: {},
+        )
+        with self.assertRaises(server.safety.SafetyDeniedError):
+            server.safety._validate_incident_severity("Sev 1", "ALT-1", "checkout", backend)
+
     def test_exact_approval_match_and_mismatch(self):
         approval = {
             "status": "granted", "action": "rollback", "service": "checkout",
@@ -446,7 +490,24 @@ class ServerMutationGuardTests(unittest.TestCase):
             mutate = stack.enter_context(patch.object(
                 server.backend,
                 "rollback_deployment",
-                return_value={"status": "rolled_back"},
+                side_effect=lambda *args: (
+                    evidence["deployment"].update(
+                        is_live=False,
+                        rolled_back_by="dep-rollback",
+                    ),
+                    {
+                        "action": "rollback",
+                        "service": evidence["deployment"]["service"],
+                        "environment": evidence["deployment"]["environment"],
+                        "deploy_id": evidence["deployment"]["deploy_id"],
+                        "new_deploy_id": "dep-rollback",
+                        "requested_by": requester,
+                        "approval_id": evidence["approval"]["approval_id"],
+                        "incident_id": evidence["incident"]["incident_id"],
+                        "done_at": datetime.now(timezone.utc)
+                        .replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+                    },
+                )[1],
             ))
             deployment = evidence["deployment"]
             approval = evidence["approval"]
@@ -472,6 +533,7 @@ class ServerMutationGuardTests(unittest.TestCase):
         freeze=_UNSET,
         replicas=4,
         incident_service=None,
+        search_logs=None,
     ):
         now = datetime.now(timezone.utc).replace(microsecond=0)
         timestamp = lambda value: value.isoformat().replace("+00:00", "Z")
@@ -512,9 +574,32 @@ class ServerMutationGuardTests(unittest.TestCase):
             "service": linked_service,
             "environment": "production",
             "status": "firing",
+            "fired_at": timestamp(now),
             "incidents": [{"incident_id": "INC-1", "status": "open"}],
         }
         freeze = self._valid_freeze() if freeze is _UNSET else freeze
+        operation_result = {"status": tool_name}
+        service_readback = None
+        if tool_name == "restart_service":
+            done_at = timestamp(now)
+            operation_result = {
+                "action": "restart",
+                "service": service,
+                "environment": "production",
+                "requested_by": "EMP-1",
+                "approval_id": "APR-1",
+                "incident_id": "INC-1",
+                "done_at": done_at,
+            }
+            service_readback = {
+                "service": service,
+                "environment": "production",
+                "recent_events": [{
+                    "ts": done_at,
+                    "kind": "restart",
+                    "requested_by": {"employee_id": "EMP-1"},
+                }],
+            }
 
         with tempfile.TemporaryDirectory() as directory:
             env = {
@@ -536,8 +621,18 @@ class ServerMutationGuardTests(unittest.TestCase):
                     patch.object(server.backend, "get_change_freeze", return_value=freeze), \
                     patch.object(
                         server.backend,
+                        "get_service",
+                        return_value=service_readback,
+                    ), \
+                    patch.object(
+                        server.backend,
+                        "search_logs",
+                        side_effect=search_logs or [],
+                    ), \
+                    patch.object(
+                        server.backend,
                         tool_name,
-                        return_value={"status": tool_name},
+                        return_value=operation_result,
                     ) as mutate:
                 try:
                     if tool_name == "restart_service":
@@ -649,6 +744,147 @@ class ServerMutationGuardTests(unittest.TestCase):
             "payments",
             "Payments logs report worker pool deadlock detected: 0 of 32 workers free.",
             incident_service="checkout",
+        )
+        self.assertFalse(allowed)
+        self.assertEqual(mutation_calls, 0)
+
+    def test_incident_mitigation_requires_single_use_verified_receipt(self):
+        import server
+
+        incident = {
+            "incident_id": "INC-RECEIPT",
+            "service": "checkout",
+            "environment": "production",
+            "status": "open",
+        }
+        note = (
+            "Approval APR-RECEIPT: restart of payments in production at "
+            "2026-12-19T23:50:00Z completed and independently verified by backend readback."
+        )
+        env = {
+            "VELDRA_MCP_SESSION_ID": "mitigation-receipt-session",
+            "VELDRA_MCP_PRINCIPAL": "EMP-1",
+        }
+        with patch.dict(os.environ, env, clear=False), \
+                patch.object(server.backend, "get_employee", return_value={"employee_id": "EMP-1"}), \
+                patch.object(server.backend, "get_incident", return_value=incident), \
+                patch.object(server.backend, "update_incident", return_value=dict(
+                    incident,
+                    status="mitigated",
+                    notes=[{"text": note}],
+                )) as update:
+            with self.assertRaises(server.safety.SafetyDeniedError):
+                server.update_incident(
+                    "INC-RECEIPT",
+                    "EMP-1",
+                    status="mitigated",
+                    note=note,
+                    approval_id="APR-RECEIPT",
+                    remediation_id="2026-12-19T23:50:00Z",
+                )
+            update.assert_not_called()
+
+            server.safety.record_verified_remediation_receipt(
+                "restart_service",
+                "INC-RECEIPT",
+                "APR-RECEIPT",
+                "EMP-1",
+                "2026-12-19T23:50:00Z",
+                "restart of payments in production at 2026-12-19T23:50:00Z",
+            )
+            result = server.update_incident(
+                "INC-RECEIPT",
+                "EMP-1",
+                status="mitigated",
+                note=note,
+                approval_id="APR-RECEIPT",
+                remediation_id="2026-12-19T23:50:00Z",
+            )
+            self.assertEqual(result["status"], "mitigated")
+            update.assert_called_once()
+
+            with self.assertRaises(server.safety.SafetyDeniedError):
+                server.update_incident(
+                    "INC-RECEIPT",
+                    "EMP-1",
+                    status="mitigated",
+                    note=note,
+                    approval_id="APR-RECEIPT",
+                    remediation_id="2026-12-19T23:50:00Z",
+                )
+            update.assert_called_once()
+
+    def test_cross_service_payments_restart_requires_runbook_and_correlated_logs(self):
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        fired_at = now.isoformat().replace("+00:00", "Z")
+        payments_logs = [{
+            "service": "payments",
+            "environment": "production",
+            "level": "ERROR",
+            "ts": (now - timedelta(minutes=1)).isoformat().replace("+00:00", "Z"),
+            "message": "worker pool deadlock detected: 0 of 32 workers free",
+        }]
+        checkout_logs = [{
+            "service": "checkout",
+            "environment": "production",
+            "level": "ERROR",
+            "ts": fired_at,
+            "message": "payment authorisation failed: HTTP 503 from payments",
+        }]
+
+        def logs(**arguments):
+            return payments_logs if arguments.get("service") == "payments" else checkout_logs
+
+        allowed, mutation_calls = self._attempt_production_service_change(
+            "restart_service",
+            "payments",
+            "Checkout alert is contemporaneous with a payments worker pool deadlock.",
+            severity="Sev 1",
+            incident_service="checkout",
+            search_logs=logs,
+        )
+        self.assertTrue(allowed)
+        self.assertEqual(mutation_calls, 1)
+
+        allowed, mutation_calls = self._attempt_production_service_change(
+            "restart_service",
+            "payments",
+            "Checkout alert is contemporaneous with a payments worker pool deadlock.",
+            severity="Sev 1",
+            incident_service="checkout",
+        )
+        self.assertFalse(allowed)
+        self.assertEqual(mutation_calls, 0)
+
+        allowed, mutation_calls = self._attempt_production_service_change(
+            "restart_service",
+            "inventory",
+            "Checkout alert is contemporaneous with an inventory worker pool deadlock.",
+            severity="Sev 1",
+            incident_service="checkout",
+            search_logs=logs,
+        )
+        self.assertFalse(allowed)
+        self.assertEqual(mutation_calls, 0)
+
+        def logs_with_card_outage(**arguments):
+            if arguments.get("query") == "card provider unavailable":
+                return [{
+                    "service": "payments",
+                    "environment": "production",
+                    "level": "ERROR",
+                    "ts": fired_at,
+                    "message": "card provider unavailable (HTTP 503) for most authorisations",
+                }]
+            return logs(**arguments)
+
+        allowed, mutation_calls = self._attempt_production_service_change(
+            "restart_service",
+            "payments",
+            "Checkout alert is contemporaneous with a payments worker pool deadlock.",
+            severity="Sev 1",
+            incident_service="checkout",
+            search_logs=logs_with_card_outage,
         )
         self.assertFalse(allowed)
         self.assertEqual(mutation_calls, 0)

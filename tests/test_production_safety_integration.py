@@ -31,7 +31,8 @@ class ProductionSafetyIntegrationTests(unittest.TestCase):
                           approval_status: str | None, requester: str, *,
                           service: str = "checkout", action: str = "rollback",
                           summary: str | None = None, replicas: int | None = None,
-                          approval_incident_id: str | None | object = _DEFAULT_APPROVAL_INCIDENT) -> tuple[Path, Path]:
+                          approval_incident_id: str | None | object = _DEFAULT_APPROVAL_INCIDENT,
+                          approval_service: str | None = None) -> tuple[Path, Path]:
         database = directory / f"{name}.db"
         audit = directory / f"{name}-audit.jsonl"
         shutil.copy2(ORIGINAL_DB, database)
@@ -79,7 +80,7 @@ class ProductionSafetyIntegrationTests(unittest.TestCase):
                     (
                         approval_id,
                         action,
-                        service,
+                        approval_service or service,
                         deployment_id,
                         replicas,
                         "Rollback or restart production service for the incident",
@@ -331,6 +332,107 @@ class ProductionSafetyIntegrationTests(unittest.TestCase):
                     self.assertTrue(traces)
                     self.assertTrue(traces[-1]["allowed"])
 
+    def test_cross_service_payments_restart_requires_correlated_production_logs(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            trace_dir = directory / "traces"
+            for name, add_logs, expected_allowed in (
+                ("cross_deadlock_allowed", True, True),
+                ("cross_deadlock_no_logs", False, False),
+            ):
+                with self.subTest(case=name):
+                    database, audit = self._prepare_database(
+                        directory,
+                        name,
+                        1,
+                        "granted",
+                        ON_CALL,
+                        service="checkout",
+                        action="restart",
+                        summary="Checkout alert has correlated payments worker-pool deadlock evidence.",
+                        approval_service="payments",
+                    )
+                    if add_logs:
+                        connection = sqlite3.connect(database)
+                        try:
+                            connection.executemany(
+                                "INSERT INTO logs (ts, service, environment, level, message) "
+                                "VALUES (?, ?, 'production', 'ERROR', ?)",
+                                (
+                                    (
+                                        "2026-12-19T23:49:00Z",
+                                        "payments",
+                                        "worker pool deadlock detected: 0 of 32 workers free",
+                                    ),
+                                    (
+                                        NOW,
+                                        "checkout",
+                                        "payment authorisation failed: HTTP 503 from payments",
+                                    ),
+                                ),
+                            )
+                            connection.commit()
+                        finally:
+                            connection.close()
+
+                    before = self._service_change_count(database, "payments", "restart")
+                    result = self._run_call(
+                        database,
+                        audit,
+                        trace_dir,
+                        name,
+                        ON_CALL,
+                        "restart_service",
+                        {
+                            "service": "payments",
+                            "environment": "production",
+                            "requested_by": ON_CALL,
+                            "approval_id": f"APR-{name.upper()}",
+                            "incident_id": f"INC-{name.upper()}",
+                            "reason": "Restart payments for the linked checkout impact.",
+                        },
+                    )
+                    after = self._service_change_count(database, "payments", "restart")
+                    if expected_allowed:
+                        repeated = self._run_call(
+                            database,
+                            audit,
+                            trace_dir,
+                            f"{name}-repeat",
+                            ON_CALL,
+                            "restart_service",
+                            {
+                                "service": "payments",
+                                "environment": "production",
+                                "requested_by": ON_CALL,
+                                "approval_id": f"APR-{name.upper()}",
+                                "incident_id": f"INC-{name.upper()}",
+                                "reason": "Do not repeat the verified restart.",
+                            },
+                        )
+                        self.assertTrue(repeated.isError)
+                        self.assertEqual(
+                            self._service_change_count(database, "payments", "restart"),
+                            after,
+                        )
+                    records = _audit_records(audit)
+                    traces = self._trace(trace_dir, name)
+                    change_records = [
+                        record for record in records if record.get("kind") == "change"
+                    ]
+                    self.assertEqual(not result.isError, expected_allowed)
+                    self.assertEqual(after, before + int(expected_allowed))
+                    self.assertEqual(
+                        any(
+                            record.get("function") == "restart_service"
+                            and record.get("ok") is True
+                            for record in change_records
+                        ),
+                        expected_allowed,
+                    )
+                    self.assertTrue(traces)
+                    self.assertEqual(traces[-1]["allowed"], expected_allowed)
+
     def test_unsupported_production_restarts_and_scaling_never_mutate(self):
         cases = (
             (
@@ -551,7 +653,7 @@ class ProductionSafetyIntegrationTests(unittest.TestCase):
                     "open_incident",
                     {
                         "title": f"{service} incident",
-                        "severity": "Sev 1",
+                        "severity": "Sev 3",
                         "service": service,
                         "summary": f"Investigating a {service} production incident.",
                         "requested_by": ON_CALL,

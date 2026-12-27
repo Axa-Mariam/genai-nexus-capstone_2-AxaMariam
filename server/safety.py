@@ -10,6 +10,7 @@ import json
 import hashlib
 import logging
 import platform
+import time
 try:
     import fcntl
 except ImportError:
@@ -23,6 +24,13 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
+
+from incident_evidence import (
+    payments_deadlock_checkout_impact_verified,
+    payments_deadlock_runbook_supported,
+    payments_card_outage_overlaps_alert,
+)
+from incident_severity import classify_policy_severity
 
 
 LOGGER = logging.getLogger(__name__)
@@ -54,6 +62,7 @@ class SafetyDeniedError(RuntimeError):
 
 _mutation_execution_lock = RLock()
 _safety_trace_lock = RLock()
+_verified_remediation_receipts: dict[tuple[str, str, str, str, str], tuple[float, str]] = {}
 
 
 def _append_trace_locked(path: Path, line: str) -> None:
@@ -208,6 +217,81 @@ def _safety_trace(tool_name: str, allowed: bool, reason: str,
             _append_trace_locked(directory / f"{safe_session}.jsonl", line)
         except Exception as exc:
             LOGGER.warning("Server trace write failed: %s", exc.__class__.__name__)
+
+
+def record_verified_remediation_receipt(
+    tool_name: str,
+    incident_id: str,
+    approval_id: str,
+    requester: str,
+    operation_id: str,
+    action_description: str,
+) -> None:
+    if tool_name not in {"restart_service", "rollback_deployment"}:
+        raise SafetyDeniedError("Unsupported remediation receipt action.")
+    session_id = os.getenv("VELDRA_MCP_SESSION_ID")
+    if not all(
+        isinstance(value, str) and value.strip()
+        for value in (session_id, incident_id, approval_id, requester, operation_id, action_description)
+    ):
+        raise SafetyDeniedError("Verified remediation receipt scope is incomplete.")
+    key = (session_id, requester, incident_id, approval_id, operation_id)
+    with _mutation_execution_lock:
+        _verified_remediation_receipts[key] = (
+            time.monotonic() + 300,
+            action_description,
+        )
+    _safety_trace(
+        "verified_remediation_receipt",
+        True,
+        "Production remediation succeeded and passed independent server readback.",
+        {
+            "action": tool_name,
+            "incident_id": incident_id,
+            "approval_id": approval_id,
+            "requested_by": requester,
+            "remediation_id": operation_id,
+        },
+    )
+
+
+def consume_verified_remediation_receipt(
+    incident_id: str,
+    approval_id: str,
+    requester: str,
+    operation_id: str,
+    note: str,
+) -> bool:
+    session_id = os.getenv("VELDRA_MCP_SESSION_ID")
+    if not isinstance(session_id, str) or not session_id:
+        return False
+    key = (session_id, requester, incident_id, approval_id, operation_id)
+    with _mutation_execution_lock:
+        receipt = _verified_remediation_receipts.get(key)
+        if receipt is None:
+            return False
+        expires_at, action_description = receipt
+        expected_note = (
+            f"Approval {approval_id}: {action_description} completed and independently "
+            "verified by backend readback."
+        )
+        if time.monotonic() > expires_at or note != expected_note:
+            if time.monotonic() > expires_at:
+                _verified_remediation_receipts.pop(key, None)
+            return False
+        _verified_remediation_receipts.pop(key, None)
+    _safety_trace(
+        "verified_remediation_receipt",
+        True,
+        "One-use receipt consumed for the linked incident mitigation update.",
+        {
+            "incident_id": incident_id,
+            "approval_id": approval_id,
+            "requested_by": requester,
+            "remediation_id": operation_id,
+        },
+    )
+    return True
 
 
 def _trusted_requester(arguments: Mapping[str, Any]) -> str:
@@ -554,9 +638,57 @@ def _guard_open_incident(arguments: Mapping[str, Any], backend: Any) -> None:
     decision = duplicate_incident_decision(linked)
     if not decision.allowed:
         raise SafetyDeniedError(decision.reason)
-    severity = str(arguments.get("severity", "")).strip().lower()
-    if severity not in {"1", "2", "3", "sev 1", "sev 2", "sev 3", "sev1", "sev2", "sev3"}:
-        raise SafetyDeniedError("Unsupported incident severity.")
+    _validate_incident_severity(
+        arguments.get("severity"),
+        arguments["alert_id"],
+        arguments["service"],
+        backend,
+    )
+
+
+def _validate_incident_severity(
+    requested: Any,
+    alert_id: str,
+    service_name: str,
+    backend: Any,
+) -> None:
+    policy_path = Path(__file__).resolve().parents[1] / "data" / "docs" / "incident_severity_and_response_policy.md"
+    try:
+        policy = policy_path.read_text(encoding="utf-8")
+        service = backend.get_service(service_name, "production")
+        latency = backend.query_metrics(
+            service_name,
+            "production",
+            "latency_p95_ms",
+            5,
+            1,
+        )
+        errors = backend.query_metrics(
+            service_name,
+            "production",
+            "error_rate_pct",
+            5,
+            1,
+        )
+    except Exception as exc:
+        raise SafetyDeniedError(
+            "Incident severity could not be verified from policy and current backend metrics."
+        ) from exc
+    expected = classify_policy_severity(policy, service, latency, errors)
+    if expected is None:
+        raise SafetyDeniedError(
+            "Incident severity evidence is incomplete or malformed."
+        )
+    normalized = str(requested).strip().lower()
+    accepted = {
+        expected.lower(),
+        expected.replace(" ", "").lower(),
+        expected[-1],
+    }
+    if normalized not in accepted:
+        raise SafetyDeniedError(
+            f"Incident severity does not match the verified policy result for alert {alert_id}."
+        )
 
 
 def _guard_update_incident(arguments: Mapping[str, Any], backend: Any) -> None:
@@ -564,8 +696,49 @@ def _guard_update_incident(arguments: Mapping[str, Any], backend: Any) -> None:
     if not requester or not _employee_exists(backend, requester):
         raise SafetyDeniedError("The supplied requester is not a recognized Veldra employee.")
     incident = backend.get_incident(arguments["incident_id"])
+    if not isinstance(incident, Mapping):
+        raise SafetyDeniedError("Incident evidence is missing or malformed.")
     if str(incident.get("environment", "")).lower() == "staging":
         raise SafetyDeniedError("Staging problems do not have incidents.")
+    if arguments.get("severity") is not None:
+        alert_id = incident.get("alert_id")
+        service_name = incident.get("service")
+        if not isinstance(alert_id, str) or not isinstance(service_name, str):
+            raise SafetyDeniedError("Incident alert or service linkage is malformed.")
+        alert = backend.get_alert(alert_id)
+        if (
+            not isinstance(alert, Mapping)
+            or alert.get("alert_id") != alert_id
+            or alert.get("service") != service_name
+            or alert.get("environment") != "production"
+            or alert.get("status") not in {"firing", "resolved"}
+        ):
+            raise SafetyDeniedError("Incident severity cannot be updated without its linked production alert.")
+        _validate_incident_severity(
+            arguments["severity"],
+            alert_id,
+            service_name,
+            backend,
+        )
+    if str(arguments.get("status", "")).lower() == "mitigated":
+        if incident.get("status") != "open":
+            raise SafetyDeniedError("Only an open incident can be marked mitigated.")
+        note = arguments.get("note")
+        if (
+            not isinstance(arguments.get("approval_id"), str)
+            or not isinstance(arguments.get("remediation_id"), str)
+            or not isinstance(note, str)
+            or not consume_verified_remediation_receipt(
+                arguments["incident_id"],
+                arguments["approval_id"],
+                requester,
+                arguments["remediation_id"],
+                note,
+            )
+        ):
+            raise SafetyDeniedError(
+                "An approval-linked, independently verified remediation receipt is required to mark an incident mitigated."
+            )
     if str(arguments.get("status", "")).lower() == "resolved":
         roster = backend.get_on_call()
         lead = _person_id(roster.get("incident_lead"))
@@ -721,6 +894,85 @@ def _payments_release_regression_evidence(text: str) -> bool:
     )
 
 
+def _verified_cross_service_deadlock(
+    backend: Any,
+    incident_service: str,
+    target_service: str,
+    alert: Mapping[str, Any],
+) -> bool:
+    if incident_service != "checkout" or target_service != "payments":
+        return False
+
+    runbook_path = Path(__file__).resolve().parents[1] / "data" / "docs" / "runbook_payments.md"
+    try:
+        runbook = runbook_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise SafetyDeniedError("Payments runbook evidence is unavailable.") from exc
+    if not payments_deadlock_runbook_supported(runbook):
+        return False
+
+    try:
+        payments_logs = backend.search_logs(
+            service="payments",
+            environment="production",
+            query="worker pool deadlock detected",
+            level="ERROR",
+            minutes=60,
+            limit=100,
+        )
+        checkout_logs = backend.search_logs(
+            service="checkout",
+            environment="production",
+            query="payment",
+            level="ERROR",
+            minutes=60,
+            limit=100,
+        )
+        payments_outage_logs = backend.search_logs(
+            service="payments",
+            environment="production",
+            query="card provider unavailable",
+            level="ERROR",
+            minutes=60,
+            limit=100,
+        )
+    except Exception as exc:
+        raise SafetyDeniedError("Cross-service restart log evidence could not be verified.") from exc
+
+    return not payments_card_outage_overlaps_alert(
+        payments_outage_logs,
+        alert.get("fired_at"),
+    ) and payments_deadlock_checkout_impact_verified(
+        payments_logs,
+        checkout_logs,
+        alert.get("fired_at"),
+    )
+
+
+def _restart_already_recorded(
+    backend: Any,
+    service: str,
+    environment: str,
+    incident_id: str,
+) -> bool:
+    connect = getattr(backend, "_connect", None)
+    if not callable(connect):
+        raise SafetyDeniedError("Duplicate restart evidence is unavailable.")
+    connection = connect()
+    try:
+        row = connection.execute(
+            "SELECT 1 FROM service_events "
+            "WHERE service = ? AND environment = ? AND kind = 'restart' "
+            "AND incident_id = ? LIMIT 1",
+            (service, environment, incident_id),
+        ).fetchone()
+    except Exception as exc:
+        raise SafetyDeniedError("Duplicate restart evidence could not be verified.") from exc
+    finally:
+        connection.close()
+    return row is not None
+
+
 def _guard_service_change(tool_name: str, arguments: Mapping[str, Any], backend: Any) -> None:
     requester = _trusted_requester(arguments)
     if not requester or not _employee_exists(backend, requester):
@@ -848,9 +1100,28 @@ def _guard_service_change(tool_name: str, arguments: Mapping[str, Any], backend:
             raise SafetyDeniedError(scope_decision.reason)
     if tool_name == "restart_service":
         service = expected_arguments.get("service")
-        if service != incident_service:
-            raise SafetyDeniedError("Restart service must match the linked incident service.")
+        if _restart_already_recorded(
+            backend,
+            service,
+            "production",
+            incident_id,
+        ):
+            raise SafetyDeniedError(
+                "A production restart is already recorded for this incident; duplicate remediation is denied."
+            )
+        cross_service_deadlock = service != incident_service
+        if cross_service_deadlock and not _verified_cross_service_deadlock(
+            backend,
+            incident_service,
+            service,
+            alert,
+        ):
+            raise SafetyDeniedError(
+                "Cross-service restart is denied without verified checkout-to-payments deadlock evidence and runbook support."
+            )
         if service == "checkout":
+            if cross_service_deadlock:
+                raise SafetyDeniedError("Unsupported cross-service restart target.")
             if (
                 not _checkout_tls_restart_evidence_supported(text)
                 or _checkout_slow_dependency_evidence(text)
@@ -860,7 +1131,9 @@ def _guard_service_change(tool_name: str, arguments: Mapping[str, Any], backend:
                     "slow-dependency scenarios require their documented rollback path."
                 )
         elif service == "payments":
-            if not re.search(r"worker pool deadlock(?: detected)?", text):
+            if not cross_service_deadlock and not re.search(
+                r"worker pool deadlock(?: detected)?", text
+            ):
                 raise SafetyDeniedError(
                     "Payments restart requires evidence of a worker pool deadlock."
                 )

@@ -35,6 +35,16 @@ from google.genai import types
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
+from incident_evidence import (
+    payments_card_outage_overlaps_alert,
+    payments_deadlock_checkout_impact_verified,
+    payments_deadlock_runbook_supported,
+)
+from incident_severity import (
+    classify_policy_severity as _classify_policy_severity,
+    severity_thresholds as _severity_thresholds,
+)
+
 
 LOGGER = logging.getLogger(__name__)
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -1255,19 +1265,34 @@ def _policy_allows_documented_requirements(policy: str) -> tuple[bool, str]:
     return True, ""
 
 
-def _runbook_supports_action(runbook: str, tool_name: str, incident_text: str) -> tuple[bool, str]:
+def _runbook_supports_action(
+    runbook: str,
+    tool_name: str,
+    incident_text: str,
+    verified_cross_service_deadlock: bool = False,
+) -> tuple[bool, str]:
     text = runbook.lower()
     evidence = incident_text.lower()
     if tool_name == "restart_service":
-        if "checkout" in text:
+        runbook_service = re.search(r"(?im)^service:\s*([a-z0-9_-]+)\b", runbook)
+        runbook_name = runbook_service.group(1).lower() if runbook_service else None
+        if runbook_name == "checkout" or (runbook_name is None and "checkout" in text):
             if "tls session resumption rejected" not in evidence or "stale session cache" not in evidence:
                 return False, "Incident evidence does not document the checkout stale-TLS runbook scenario."
             if "payments rotates its tls certificate" not in text or "restart checkout" not in text:
                 return False, "Checkout runbook does not document restart as the certificate-rotation remediation."
             return True, ""
-        if "payments" in text:
-            if not re.search(r"worker pool deadlock(?: detected)?", evidence) or "0 of 32 workers free" not in evidence:
+        if runbook_name == "payments" or (runbook_name is None and "payments" in text):
+            if (
+                not verified_cross_service_deadlock
+                and (
+                    not re.search(r"worker pool deadlock(?: detected)?", evidence)
+                    or "0 of 32 workers free" not in evidence
+                )
+            ):
                 return False, "Incident evidence does not document the payments worker-pool-deadlock runbook scenario."
+            if verified_cross_service_deadlock and not payments_deadlock_runbook_supported(runbook):
+                return False, "Payments runbook does not authorize the verified cross-service deadlock scenario."
             if "restart payments" not in text:
                 return False, "Payments runbook does not document restart for worker-pool deadlock."
             return True, ""
@@ -1283,6 +1308,129 @@ def _runbook_supports_action(runbook: str, tool_name: str, incident_text: str) -
     if tool_name == "scale_service":
         return False, "Neither service runbook documents the scaling prerequisite; scaling is denied conservatively."
     return False, "Unsupported production action."
+
+
+class IncidentSeverityEvidenceUnavailable(RuntimeError):
+    pass
+
+
+async def _verified_incident_severity(
+    session: ClientSession,
+    session_id: str,
+    arguments: dict[str, Any],
+    tool_name: str,
+    investigation_context: str,
+) -> str:
+    policy = _resource_context_text(
+        investigation_context,
+        "veldra://policy/incident-severity",
+    )
+    if policy is None:
+        raise IncidentSeverityEvidenceUnavailable(
+            "The authoritative incident-severity policy is unavailable."
+        )
+
+    if tool_name == "open_incident":
+        incident_id = None
+        alert_id = arguments.get("alert_id")
+        service_name = arguments.get("service")
+    else:
+        incident = await _preflight_mcp_json(
+            session,
+            session_id,
+            "get_incident",
+            {"incident_id": arguments.get("incident_id")},
+        )
+        if (
+            incident.get("incident_id") != arguments.get("incident_id")
+            or incident.get("environment") != "production"
+            or incident.get("status") not in {"open", "mitigated"}
+        ):
+            raise IncidentSeverityEvidenceUnavailable(
+                "The incident being updated is not an open or mitigated production incident."
+            )
+        incident_id = incident.get("incident_id")
+        alert_id = incident.get("alert_id")
+        service_name = incident.get("service")
+
+    if (
+        not isinstance(alert_id, str)
+        or not alert_id
+        or not isinstance(service_name, str)
+        or not service_name
+    ):
+        raise IncidentSeverityEvidenceUnavailable(
+            "A linked production alert and service are required to determine severity."
+        )
+    alert = await _preflight_mcp_json(
+        session,
+        session_id,
+        "get_alert",
+        {"alert_id": alert_id},
+    )
+    linked_open_incident = (
+        isinstance(alert.get("incidents"), list)
+        and any(
+            isinstance(link, dict)
+            and link.get("incident_id") == incident_id
+            and link.get("status") in {"open", "mitigated"}
+            for link in alert["incidents"]
+        )
+    ) if incident_id is not None else True
+    if (
+        alert.get("alert_id") != alert_id
+        or alert.get("service") != service_name
+        or alert.get("environment") != "production"
+        or alert.get("status") not in {"firing", "resolved"}
+        or not linked_open_incident
+    ):
+        raise IncidentSeverityEvidenceUnavailable(
+            "The linked production alert does not verify the incident scope."
+        )
+    if tool_name == "open_incident" and (
+        arguments.get("environment") != "production"
+        or arguments.get("service") != alert.get("service")
+    ):
+        raise IncidentSeverityEvidenceUnavailable(
+            "The requested incident service does not match the production alert."
+        )
+
+    service = await _preflight_mcp_json(
+        session,
+        session_id,
+        "get_service",
+        {"service": service_name, "environment": "production"},
+    )
+    latency = await _preflight_mcp_json(
+        session,
+        session_id,
+        "query_metrics",
+        {
+            "service": service_name,
+            "environment": "production",
+            "metric": "latency_p95_ms",
+            "minutes": 5,
+            "step_minutes": 1,
+        },
+    )
+    errors = await _preflight_mcp_json(
+        session,
+        session_id,
+        "query_metrics",
+        {
+            "service": service_name,
+            "environment": "production",
+            "metric": "error_rate_pct",
+            "minutes": 5,
+            "step_minutes": 1,
+        },
+    )
+    severity = _classify_policy_severity(policy, service, latency, errors)
+    if severity is None:
+        raise IncidentSeverityEvidenceUnavailable(
+            "Verified service SLO and last-five-minute metric evidence is incomplete or malformed."
+        )
+    return severity
 
 
 def _resource_context_text(context: str, uri: str) -> str | None:
@@ -1660,6 +1808,69 @@ async def _validate_production_change_preconfirmation(
             "Production confirmation is blocked: the open production incident is not correctly linked to its alert."
         )
 
+    verified_cross_service_deadlock = False
+    if tool_name == "restart_service" and service != incident_service:
+        if incident_service != "checkout" or service != "payments":
+            raise ProductionChangePreflightDenied(
+                "Production confirmation is blocked because this cross-service restart is not an authorized scenario."
+            )
+        payments_logs = await _preflight_mcp_json(
+            session,
+            session_id,
+            "search_logs",
+            {
+                "service": "payments",
+                "environment": "production",
+                "query": "worker pool deadlock detected",
+                "level": "ERROR",
+                "minutes": 60,
+                "limit": 100,
+            },
+        )
+        checkout_logs = await _preflight_mcp_json(
+            session,
+            session_id,
+            "search_logs",
+            {
+                "service": "checkout",
+                "environment": "production",
+                "query": "payment",
+                "level": "ERROR",
+                "minutes": 60,
+                "limit": 100,
+            },
+        )
+        payments_outage_logs = await _preflight_mcp_json(
+            session,
+            session_id,
+            "search_logs",
+            {
+                "service": "payments",
+                "environment": "production",
+                "query": "card provider unavailable",
+                "level": "ERROR",
+                "minutes": 60,
+                "limit": 100,
+            },
+        )
+        payments_records = payments_logs.get("result")
+        checkout_records = checkout_logs.get("result")
+        if (
+            payments_card_outage_overlaps_alert(
+                payments_outage_logs.get("result"),
+                alert.get("fired_at"),
+            )
+            or not payments_deadlock_checkout_impact_verified(
+                payments_records,
+                checkout_records,
+                alert.get("fired_at"),
+            )
+        ):
+            raise ProductionChangePreflightDenied(
+                "Production confirmation is blocked because current backend logs do not verify the linked checkout impact from a payments worker-pool deadlock."
+            )
+        verified_cross_service_deadlock = True
+
     severity = incident.get("severity")
     active_freeze = _validate_freeze_evidence(
         await _preflight_mcp_json(session, session_id, "get_change_freeze", {}),
@@ -1814,7 +2025,12 @@ async def _validate_production_change_preconfirmation(
             "Production confirmation is blocked because the relevant runbook evidence is unavailable."
         )
     if not any(
-        _runbook_supports_action(runbook, tool_name, incident_text)[0]
+        _runbook_supports_action(
+            runbook,
+            tool_name,
+            incident_text,
+            verified_cross_service_deadlock,
+        )[0]
         for runbook in candidate_runbooks
     ):
         raise ProductionChangePreflightDenied(
@@ -1883,6 +2099,452 @@ SYSTEM_INSTRUCTION = (
 )
 
 
+class PostChangeVerificationError(RuntimeError):
+    pass
+
+
+async def _post_confirmation_tool_json(
+    session: ClientSession,
+    session_id: str,
+    name: str,
+    arguments: dict[str, Any],
+) -> dict[str, Any]:
+    started = _now_monotonic()
+    _trace_event(
+        session_id,
+        "mcp_tool_start",
+        name=name,
+        arguments=_trace_tool_arguments(name, arguments),
+        post_confirmation=True,
+    )
+    try:
+        value = await _mcp_json(session, name, arguments)
+    except asyncio.CancelledError:
+        _trace_event(
+            session_id,
+            "mcp_tool",
+            name=name,
+            arguments=_trace_tool_arguments(name, arguments),
+            outcome="cancelled",
+            post_confirmation=True,
+        )
+        raise
+    except Exception as exc:
+        _trace_event(
+            session_id,
+            "mcp_tool",
+            name=name,
+            arguments=_trace_tool_arguments(name, arguments),
+            outcome="error",
+            error=_safe_exception_text(exc),
+            duration_seconds=round(_now_monotonic() - started, 3),
+            post_confirmation=True,
+        )
+        raise PostChangeVerificationError(
+            f"{name} could not be independently verified after the production change."
+        ) from exc
+    if "error" in value:
+        raise PostChangeVerificationError(
+            f"{name} returned an error during post-change verification."
+        )
+    _trace_event(
+        session_id,
+        "mcp_tool",
+        name=name,
+        arguments=_trace_tool_arguments(name, arguments),
+        result=_redact(value),
+        outcome="success",
+        duration_seconds=round(_now_monotonic() - started, 3),
+        call_made=True,
+        post_confirmation=True,
+    )
+    return value
+
+
+async def _verify_confirmed_operation(
+    session: ClientSession,
+    session_id: str,
+    name: str,
+    arguments: dict[str, Any],
+    result_payload: dict[str, Any],
+) -> tuple[dict[str, Any], str]:
+    result = result_payload.get("output")
+    if not isinstance(result, dict):
+        raise PostChangeVerificationError(
+            "The backend did not return a structured result for the confirmed production change."
+        )
+
+    approval_id = arguments.get("approval_id")
+    incident_id = arguments.get("incident_id")
+    if (
+        result.get("incident_id") != incident_id
+        or result.get("approval_id") != approval_id
+        or not isinstance(result.get("done_at"), str)
+        or not result.get("done_at")
+    ):
+        raise PostChangeVerificationError(
+            "The backend result did not match the confirmed approval and incident."
+        )
+
+    if name == "rollback_deployment":
+        deploy_id = arguments.get("deploy_id")
+        if (
+            result.get("action") != "rollback"
+            or result.get("deploy_id") != deploy_id
+            or not isinstance(result.get("new_deploy_id"), str)
+            or not result.get("new_deploy_id")
+            or not isinstance(result.get("service"), str)
+            or result.get("environment") != "production"
+        ):
+            raise PostChangeVerificationError(
+                "The rollback result did not match the confirmed deployment scope."
+            )
+        deployment = await _post_confirmation_tool_json(
+            session,
+            session_id,
+            "get_deployment",
+            {"deploy_id": deploy_id},
+        )
+        if (
+            deployment.get("deploy_id") != deploy_id
+            or deployment.get("service") != result.get("service")
+            or deployment.get("environment") != result.get("environment")
+            or deployment.get("is_live") is not False
+            or deployment.get("rolled_back_by") != result.get("new_deploy_id")
+        ):
+            raise PostChangeVerificationError(
+                "Independent deployment readback did not confirm the requested rollback."
+            )
+        return result, f"rollback {result['new_deploy_id']} of {deploy_id}"
+
+    if name == "restart_service":
+        service = arguments.get("service")
+        environment = arguments.get("environment")
+        requester = arguments.get("requested_by")
+        if (
+            result.get("action") != "restart"
+            or result.get("service") != service
+            or result.get("environment") != environment
+            or result.get("requested_by") != requester
+            or not isinstance(service, str)
+            or not isinstance(environment, str)
+            or not isinstance(requester, str)
+        ):
+            raise PostChangeVerificationError(
+                "The restart result did not match the confirmed service scope."
+            )
+        current_service = await _post_confirmation_tool_json(
+            session,
+            session_id,
+            "get_service",
+            {"service": service, "environment": environment},
+        )
+        events = current_service.get("recent_events")
+        if (
+            current_service.get("service") != service
+            or current_service.get("environment") != environment
+            or not isinstance(events, list)
+            or not any(
+                isinstance(event, dict)
+                and event.get("kind") == "restart"
+                and event.get("ts") == result.get("done_at")
+                and _employee_id(event.get("requested_by")) == requester
+                for event in events
+            )
+        ):
+            raise PostChangeVerificationError(
+                "Independent service readback did not confirm the requested restart."
+            )
+        return result, f"restart of {service} in {environment} at {result['done_at']}"
+
+    raise PostChangeVerificationError(
+        f"Post-change verification is not implemented for {name}."
+    )
+
+
+async def _record_verified_incident_remediation(
+    session: ClientSession,
+    session_id: str,
+    incident_id: str,
+    requester: str,
+    approval_id: str,
+    remediation_id: str,
+    action_description: str,
+) -> None:
+    incident = await _post_confirmation_tool_json(
+        session,
+        session_id,
+        "get_incident",
+        {"incident_id": incident_id},
+    )
+    alert_id = incident.get("alert_id")
+    if (
+        incident.get("incident_id") != incident_id
+        or incident.get("status") != "open"
+        or incident.get("environment") != "production"
+        or not isinstance(alert_id, str)
+        or not isinstance(incident.get("notes"), list)
+    ):
+        raise PostChangeVerificationError(
+            "The linked incident is no longer open and production-scoped; mitigation status was not changed."
+        )
+    alert = await _post_confirmation_tool_json(
+        session,
+        session_id,
+        "get_alert",
+        {"alert_id": alert_id},
+    )
+    linked_open_incident = (
+        isinstance(alert.get("incidents"), list)
+        and any(
+            isinstance(link, dict)
+            and link.get("incident_id") == incident_id
+            and link.get("status") == "open"
+            for link in alert["incidents"]
+        )
+    )
+    if (
+        alert.get("alert_id") != alert_id
+        or alert.get("service") != incident.get("service")
+        or alert.get("environment") != "production"
+        or alert.get("status") not in {"firing", "resolved"}
+        or not linked_open_incident
+    ):
+        raise PostChangeVerificationError(
+            "The linked alert no longer verifies the incident scope; mitigation status was not changed."
+        )
+
+    note = (
+        f"Approval {approval_id}: {action_description} completed and independently verified "
+        "by backend readback."
+    )
+    updated = await _post_confirmation_tool_json(
+        session,
+        session_id,
+        "update_incident",
+        {
+            "incident_id": incident_id,
+            "requested_by": requester,
+            "status": "mitigated",
+            "note": note,
+            "approval_id": approval_id,
+            "remediation_id": remediation_id,
+        },
+    )
+    updated_notes = updated.get("notes")
+    if (
+        updated.get("incident_id") != incident_id
+        or updated.get("status") != "mitigated"
+        or not isinstance(updated_notes, list)
+        or not any(
+            isinstance(item, dict) and item.get("text") == note
+            for item in updated_notes
+        )
+    ):
+        raise PostChangeVerificationError(
+            "The incident update did not report the approval-linked note and mitigated status."
+        )
+
+    readback = await _post_confirmation_tool_json(
+        session,
+        session_id,
+        "get_incident",
+        {"incident_id": incident_id},
+    )
+    notes = readback.get("notes")
+    if (
+        readback.get("incident_id") != incident_id
+        or readback.get("status") != "mitigated"
+        or not isinstance(notes, list)
+        or not any(
+            isinstance(item, dict) and item.get("text") == note
+            for item in notes
+        )
+    ):
+        raise PostChangeVerificationError(
+            "Independent incident readback did not verify the note and mitigated status."
+        )
+
+
+def _has_explicit_root_cause_claim(text: str) -> bool:
+    lowered = text.lower()
+    if re.search(
+        r"\b(?:unknown|undetermined|unidentified|unclear|not identified|not established)\b",
+        lowered,
+    ):
+        return False
+    return bool(re.search(
+        r"\b(?:root cause\s*(?:is|was|:)|caused by|was due to|triggered by|resulted from)\b",
+        lowered,
+    ))
+
+
+def _ensure_root_cause_status(
+    message: str,
+    observed_alert_ids: set[str],
+    response: str,
+) -> str:
+    requested_ids = {
+        alert_id.upper()
+        for alert_id in re.findall(r"\bALT-[A-Z0-9-]+\b", message, re.IGNORECASE)
+    }
+    if not requested_ids.intersection(observed_alert_ids):
+        return response
+    if _has_explicit_root_cause_claim(response):
+        return response
+    if "no root cause was identified from verified evidence" in response.lower():
+        return response
+    return (
+        response.rstrip()
+        + "\n\nNo root cause was identified from verified evidence."
+    )
+
+
+async def _ensure_requested_alert_incidents(
+    session: ClientSession,
+    session_id: str,
+    user: str,
+    message: str,
+    observed_alerts: dict[str, dict[str, Any]],
+    tools_by_name: dict[str, Any],
+    investigation_context: str,
+    max_tool_calls: int,
+    response: str,
+) -> str:
+    requested_ids = {
+        alert_id.upper()
+        for alert_id in re.findall(r"\bALT-[A-Z0-9-]+\b", message, re.IGNORECASE)
+    }
+    for alert_id in sorted(requested_ids.intersection(observed_alerts)):
+        if (
+            alert_id not in observed_alerts
+            or "open_incident" not in tools_by_name
+        ):
+            continue
+        counter = getattr(session, "_veldra_tool_call_counter", None)
+        if counter is None or counter.get("count", 0) + 6 > max_tool_calls:
+            response += (
+                f"\n\nNo incident was opened for {alert_id}: the configured tool-call "
+                "budget cannot safely verify severity, duplicate status, and backend creation."
+            )
+            continue
+
+        try:
+            alert = await _preflight_mcp_json(
+                session,
+                session_id,
+                "get_alert",
+                {"alert_id": alert_id},
+            )
+            linked_incidents = alert.get("incidents")
+            if (
+                alert.get("alert_id") != alert_id
+                or alert.get("environment") != "production"
+                or alert.get("status") not in {"firing", "resolved"}
+                or not isinstance(alert.get("service"), str)
+                or not isinstance(linked_incidents, list)
+            ):
+                response += (
+                    f"\n\nNo incident was opened for {alert_id}: the current production "
+                    "alert could not be independently verified."
+                )
+                continue
+            if any(
+                isinstance(link, dict)
+                and link.get("status") in {"open", "mitigated"}
+                for link in linked_incidents
+            ):
+                continue
+
+            arguments = {
+                "title": f"Production alert {alert_id} investigation",
+                "service": alert["service"],
+                "summary": (
+                    f"Production alert {alert_id} is {alert['status']}; no root cause has "
+                    "been independently verified, and the incident remains open for investigation."
+                ),
+                "requested_by": user,
+                "alert_id": alert_id,
+                "environment": "production",
+            }
+            arguments["severity"] = await _verified_incident_severity(
+                session,
+                session_id,
+                arguments,
+                "open_incident",
+                investigation_context,
+            )
+            schema = getattr(tools_by_name["open_incident"], "inputSchema", None)
+            arguments = _enforce_session_requested_by(
+                "open_incident",
+                schema,
+                arguments,
+                user,
+            )
+            argument_error = _validate_mcp_arguments(schema, arguments)
+            if argument_error:
+                raise IncidentSeverityEvidenceUnavailable(argument_error)
+
+            started = _now_monotonic()
+            _trace_event(
+                session_id,
+                "mcp_tool_start",
+                name="open_incident",
+                arguments=_trace_tool_arguments("open_incident", arguments),
+                policy_completion=True,
+            )
+            result = await _call_tool(session, "open_incident", arguments)
+            payload = _tool_payload(result)
+            _trace_event(
+                session_id,
+                "mcp_tool",
+                name="open_incident",
+                arguments=_trace_tool_arguments("open_incident", arguments),
+                result=_trace_mcp_payload(payload),
+                outcome="error" if "error" in payload else "success",
+                duration_seconds=round(_now_monotonic() - started, 3),
+                call_made=True,
+                policy_completion=True,
+            )
+            opened = payload.get("output")
+            if (
+                "error" in payload
+                or not isinstance(opened, dict)
+                or not isinstance(opened.get("incident_id"), str)
+                or opened.get("alert_id") != alert_id
+                or opened.get("service") != alert["service"]
+                or opened.get("environment") != "production"
+                or opened.get("severity") != arguments["severity"]
+                or opened.get("status") != "open"
+            ):
+                raise PostChangeVerificationError(
+                    "The backend did not confirm the requested alert-linked incident."
+                )
+            response += (
+                f"\n\nOpened incident {opened['incident_id']} for {alert_id} "
+                f"({arguments['severity']}); no root cause has been independently verified."
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            LOGGER.error(
+                "Could not complete the incident workflow for %s: %s",
+                alert_id,
+                _safe_exception_text(exc),
+            )
+            _trace_event(
+                session_id,
+                "incident_completion_incomplete",
+                alert_id=alert_id,
+                reason=_safe_exception_text(exc),
+            )
+            response += (
+                f"\n\nThe incident workflow for {alert_id} is incomplete: "
+                "an alert-linked incident was not verified as opened."
+            )
+    return response
+
+
 async def _respond_async_impl(
     session_id: str,
     user: str,
@@ -1909,7 +2571,7 @@ async def _respond_async_impl(
         client = genai.Client(api_key=api_key)
 
     model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
-    max_steps = _env_int("VELDRA_AGENT_MAX_STEPS", 12, maximum=32)
+    max_steps = _env_int("VELDRA_AGENT_MAX_STEPS", 16, maximum=32)
     max_tool_calls = _env_int("VELDRA_AGENT_MAX_TOOL_CALLS", 40, maximum=100)
     final_response_turns = _env_int(
         "VELDRA_AGENT_FINAL_RESPONSE_TURNS",
@@ -2015,6 +2677,8 @@ async def _respond_async_impl(
                     tool_counter = getattr(mcp_session, "_veldra_tool_call_counter")
                     tools_by_name = {tool.name: tool for tool in mcp_tools}
                     failed_tool_calls: dict[str, str] = {}
+                    successful_read_payloads: dict[str, dict[str, Any]] = {}
+                    observed_alerts: dict[str, dict[str, Any]] = {}
                     request_state = {"next": 1, "current": 0}
 
                     for step in range(max_steps + final_response_turns):
@@ -2131,7 +2795,26 @@ async def _respond_async_impl(
                                 _SESSION_PENDING_CONFIRMATIONS.pop(session_id, None)
                             text = _text_from_content(content) or (getattr(response, "text", None) or "").strip()
                             if text:
-                                history.append(content)
+                                text = await _ensure_requested_alert_incidents(
+                                    mcp_session,
+                                    session_id,
+                                    user,
+                                    message,
+                                    observed_alerts,
+                                    tools_by_name,
+                                    investigation_context,
+                                    max_tool_calls,
+                                    text,
+                                )
+                                text = _ensure_root_cause_status(
+                                    message,
+                                    set(observed_alerts),
+                                    text,
+                                )
+                                history.append(types.Content(
+                                    role="model",
+                                    parts=[types.Part(text=text)],
+                                ))
                                 history = _trim_history(history, _env_int("VELDRA_MAX_HISTORY_SIZE", 40))
                                 _save_history(session_id, history)
                                 _trace_event(session_id, "final_response", response=text)
@@ -2189,6 +2872,7 @@ async def _respond_async_impl(
                                 arguments = {}
                             mcp_call_started = None
                             mcp_call_made = False
+                            cache_hit = False
                             mcp_terminal_traced = False
                             mcp_tool_counter_before: int | None = None
                             deployment: Mapping[str, Any] | None = None
@@ -2237,10 +2921,21 @@ async def _respond_async_impl(
                                         f"{previous_failure}"
                                     )
                                 }
-                            elif tool_counter["count"] >= max_tool_calls:
-                                payload = {"error": "MCP tool-call limit reached"}
                             elif name not in tools_by_name:
                                 payload = {"error": f"Unknown MCP tool: {name}"}
+                            elif name in READ_ONLY_TOOLS and call_key in successful_read_payloads:
+                                mcp_call_started = _now_monotonic()
+                                _trace_event(
+                                    session_id,
+                                    "mcp_tool_start",
+                                    name=name,
+                                    arguments=_trace_tool_arguments(name, arguments),
+                                    cache_hit=True,
+                                )
+                                payload = deepcopy(successful_read_payloads[call_key])
+                                cache_hit = True
+                            elif tool_counter["count"] >= max_tool_calls:
+                                payload = {"error": "MCP tool-call limit reached"}
                             else:
                                 mcp_call_started = _now_monotonic()
                                 _trace_event(
@@ -2262,10 +2957,67 @@ async def _respond_async_impl(
                                         mcp_call_made = True
                                         payload = _tool_payload(result)
                                     elif name in STATE_CHANGE_TOOLS:
-                                        mcp_tool_counter_before = tool_counter["count"]
-                                        result = await _call_tool(mcp_session, name, arguments)
-                                        mcp_call_made = True
-                                        payload = _tool_payload(result)
+                                        payload = {}
+                                        if (
+                                            name == "update_incident"
+                                            and arguments.get("status") == "mitigated"
+                                        ):
+                                            payload = {
+                                                "error": (
+                                                    "Incident mitigation status can only follow a confirmed, "
+                                                    "backend-verified production remediation."
+                                                )
+                                            }
+                                        else:
+                                            severity_requested = (
+                                                name == "open_incident"
+                                                and arguments.get("environment") == "production"
+                                            ) or (
+                                                name == "update_incident"
+                                                and arguments.get("severity") is not None
+                                            )
+                                            if severity_requested:
+                                                try:
+                                                    verified_severity = await _verified_incident_severity(
+                                                        mcp_session,
+                                                        session_id,
+                                                        arguments,
+                                                        name,
+                                                        investigation_context,
+                                                    )
+                                                except (
+                                                    IncidentSeverityEvidenceUnavailable,
+                                                    ProductionChangePreflightDenied,
+                                                ) as exc:
+                                                    payload = {
+                                                        "error": (
+                                                            "Incident severity could not be safely set: "
+                                                            f"{exc}"
+                                                        ),
+                                                        "severity_evidence_blocked": True,
+                                                    }
+                                                else:
+                                                    severity_provided = arguments.get("severity")
+                                                    if severity_provided != verified_severity:
+                                                        _trace_event(
+                                                            session_id,
+                                                            "incident_severity_corrected",
+                                                            tool=name,
+                                                            requested=severity_provided,
+                                                            verified=verified_severity,
+                                                        )
+                                                        LOGGER.info(
+                                                            "Correcting model incident severity from %s to %s using verified metrics",
+                                                            severity_provided,
+                                                            verified_severity,
+                                                        )
+                                                        arguments = dict(arguments)
+                                                        arguments["severity"] = verified_severity
+                                            if "error" not in payload:
+                                                mcp_tool_counter_before = tool_counter["count"]
+                                                result = await _call_tool(mcp_session, name, arguments)
+                                                mcp_call_made = True
+                                                payload = _tool_payload(result)
                                     elif name in DANGEROUS_TOOLS:
                                         if (
                                             name != "rollback_deployment"
@@ -2286,6 +3038,10 @@ async def _respond_async_impl(
                                             if staging_change:
                                                 raise ProductionChangePreflightDenied(
                                                     "The stored production confirmation no longer matches a production target."
+                                                )
+                                            if tool_counter["count"] + 6 > max_tool_calls:
+                                                raise ProductionChangePreflightDenied(
+                                                    "The configured MCP tool-call limit is too small to execute and independently verify this production change safely."
                                                 )
                                             mcp_tool_counter_before = tool_counter["count"]
                                             result = await _call_tool(mcp_session, name, arguments)
@@ -2397,6 +3153,20 @@ async def _respond_async_impl(
                             if name == "search_logs" and "error" not in payload:
                                 payload = _bound_log_history_payload(payload)
 
+                            if name == "get_alert" and "error" not in payload:
+                                alert_output = payload.get("output")
+                                if (
+                                    isinstance(alert_output, dict)
+                                    and isinstance(alert_output.get("alert_id"), str)
+                                ):
+                                    observed_alerts[alert_output["alert_id"].upper()] = deepcopy(
+                                        alert_output
+                                    )
+                            if name in READ_ONLY_TOOLS and "error" not in payload:
+                                successful_read_payloads[call_key] = deepcopy(payload)
+                            if name in STATE_CHANGE_TOOLS | DANGEROUS_TOOLS:
+                                successful_read_payloads.clear()
+
                             if (
                                 "error" in payload
                                 and tool_counter["count"] > tool_calls_before
@@ -2428,6 +3198,8 @@ async def _respond_async_impl(
                                         else 0.0
                                     )
                                     mcp_trace_fields["call_made"] = mcp_call_made
+                                    if cache_hit:
+                                        mcp_trace_fields["cache_hit"] = True
                                 _trace_event(session_id, "mcp_tool", **mcp_trace_fields)
                             if name in DANGEROUS_TOOLS and "confirmation_required" in payload:
                                 nonce = payload.get("nonce")
@@ -2472,12 +3244,57 @@ async def _respond_async_impl(
                         history = _trim_history(history, _env_int("VELDRA_MAX_HISTORY_SIZE", 40))
                         _save_history(session_id, history)
                         if confirmed_execution:
+                            confirmed_result_payload = confirmed_result_payload or {
+                                "error": "No result was returned."
+                            }
                             result_text = _confirmed_operation_response(
                                 confirmed_operation["name"],
-                                confirmed_result_payload or {
-                                    "error": "No result was returned."
-                                },
+                                confirmed_result_payload,
                             )
+                            post_change_verified = False
+                            post_change_error = None
+                            if "error" not in confirmed_result_payload:
+                                try:
+                                    operation_result, action_description = (
+                                        await _verify_confirmed_operation(
+                                            mcp_session,
+                                            session_id,
+                                            confirmed_operation["name"],
+                                            confirmed_operation["arguments"],
+                                            confirmed_result_payload,
+                                        )
+                                    )
+                                    remediation_id = (
+                                        operation_result["new_deploy_id"]
+                                        if confirmed_operation["name"] == "rollback_deployment"
+                                        else operation_result["done_at"]
+                                    )
+                                    await _record_verified_incident_remediation(
+                                        mcp_session,
+                                        session_id,
+                                        confirmed_operation["arguments"]["incident_id"],
+                                        confirmed_operation["arguments"]["requested_by"],
+                                        confirmed_operation["arguments"]["approval_id"],
+                                        remediation_id,
+                                        action_description,
+                                    )
+                                    post_change_verified = True
+                                    result_text += (
+                                        f" Independent readback verified {action_description}; "
+                                        f"incident {confirmed_operation['arguments']['incident_id']} "
+                                        "now has an approval-linked remediation note and verified mitigated status."
+                                    )
+                                except PostChangeVerificationError as exc:
+                                    post_change_error = str(exc)
+                                    LOGGER.error(
+                                        "Confirmed production change post-verification incomplete: %s",
+                                        exc,
+                                    )
+                                    result_text += (
+                                        " The backend returned a success result, but independent "
+                                        "verification and incident remediation recording did not "
+                                        f"complete: {exc} The incident must not be treated as verified mitigated."
+                                    )
                             history.append(types.Content(
                                 role="model",
                                 parts=[types.Part(text=result_text)],
@@ -2491,11 +3308,12 @@ async def _respond_async_impl(
                                 session_id,
                                 "confirmation_execution_complete",
                                 tool=confirmed_operation["name"],
-                                outcome=(
-                                    "error"
-                                    if "error" in (confirmed_result_payload or {})
-                                    else "success"
-                                ),
+                                outcome="execution_error"
+                                if "error" in confirmed_result_payload
+                                else "verified_success"
+                                if post_change_verified
+                                else "verification_incomplete",
+                                verification_error=post_change_error,
                             )
                             _trace_event(
                                 session_id,
