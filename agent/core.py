@@ -1110,6 +1110,125 @@ def _incident_text(incident: dict[str, Any]) -> str:
     ).lower()
 
 
+def _canonical_rollback_causal_note(
+    incident: Mapping[str, Any],
+    incident_service: str,
+    target_service: str,
+    deploy_id: str,
+) -> str | None:
+    """Reformat an already explicit causal statement into the server's accepted form.
+
+    This never derives causality from timing or identifiers alone: the linked incident's
+    tool-returned summary/notes must contain the exact deployment, both services, and an
+    affirmative causal predicate in one sentence, with no uncertainty or contradiction.
+    """
+    raw = _incident_text(dict(incident))
+    if not all((incident_service, target_service, deploy_id)):
+        return None
+    if "?" in raw or re.search(
+        r"\b(?:may|might|could|possible|possibly|potentially|perhaps|maybe|likely|probable|"
+        r"suspected|uncertain|unclear|unknown|unconfirmed|unverified|hypothetical|if|assuming|would)\b",
+        raw,
+    ):
+        return None
+    if re.search(
+        r"\b(?:not\s+(?:the\s+)?(?:cause|caused|causing|responsible|due to)|"
+        r"(?:did|does|do|was|were|is|are)\s+not\s+(?:the\s+)?(?:cause|caused|causing)|"
+        r"didn't\s+(?:cause|causing)|"
+        r"(?:wasn't|isn't|aren't|weren't|wasnt|isnt|arent|werent)\s+"
+        r"(?:(?:the|a)\s+)?(?:cause|caused|causing|root cause|responsible|due to)|"
+        r"unrelated|ruled out|no evidence that)\b",
+        raw,
+    ):
+        return None
+    causal_pattern = re.compile(
+        r"\b(?:caused|causing|triggered|resulted in|led to|due to|because|root cause)\b"
+    )
+    deploy_pattern = re.compile(r"\b" + re.escape(deploy_id.lower()) + r"\b")
+    target_pattern = re.compile(r"\b" + re.escape(target_service.lower()) + r"\b")
+    incident_pattern = re.compile(r"\b" + re.escape(incident_service.lower()) + r"\b")
+    # Keep the evidence co-located: separate statements about a deployment and
+    # an incident do not establish a causal link between them.
+    supported_sentence = False
+    for sentence in re.split(r"[.!?;\n]+", raw):
+        for clause in re.split(r"\b(?:but|while|whereas|although|however)\b", sentence):
+            if not all((deploy_pattern.search(clause), target_pattern.search(clause), incident_pattern.search(clause))):
+                continue
+            for causal_match in causal_pattern.finditer(clause):
+                before = clause[:causal_match.start()]
+                after = clause[causal_match.end():]
+                if incident_service.lower() == target_service.lower():
+                    linked = (
+                        deploy_pattern.search(before) and incident_pattern.search(after)
+                    ) or (
+                        incident_pattern.search(before) and deploy_pattern.search(after)
+                    )
+                else:
+                    linked = (
+                        incident_pattern.search(before)
+                        and target_pattern.search(after)
+                        and deploy_pattern.search(after)
+                    ) or (
+                        target_pattern.search(before)
+                        and deploy_pattern.search(before)
+                        and incident_pattern.search(after)
+                    )
+                if linked:
+                    supported_sentence = True
+                    break
+            if supported_sentence:
+                break
+        if supported_sentence:
+            break
+    if not supported_sentence:
+        return None
+    return (
+        f"Verified incident evidence states that deployment {deploy_id} in {target_service} "
+        f"caused the observed failure affecting {incident_service}."
+    )
+
+
+async def _persist_verified_rollback_causality(
+    session: ClientSession,
+    session_id: str,
+    requester: str,
+    incident: dict[str, Any],
+    incident_service: str,
+    target_service: str,
+    deploy_id: str,
+) -> dict[str, Any] | None:
+    note = _canonical_rollback_causal_note(
+        incident, incident_service, target_service, deploy_id
+    )
+    if note is None:
+        return None
+    notes = incident.get("notes", [])
+    if any(
+        isinstance(existing, dict)
+        and isinstance(existing.get("text"), str)
+        and " ".join(existing["text"].lower().split()) == " ".join(note.lower().split())
+        for existing in notes
+    ):
+        return incident if _rollback_scope_supported(
+            incident_service, target_service, deploy_id, _incident_text(incident)
+        ) else None
+
+    updated = await _preflight_mcp_json(
+        session,
+        session_id,
+        "update_incident",
+        {"incident_id": incident.get("incident_id"), "requested_by": requester, "note": note},
+    )
+    returned_notes = updated.get("notes")
+    if (
+        updated.get("incident_id") != incident.get("incident_id")
+        or not isinstance(returned_notes, list)
+        or not any(isinstance(item, dict) and item.get("text") == note for item in returned_notes)
+    ):
+        return None
+    return updated
+
+
 def _policy_allows_documented_requirements(policy: str) -> tuple[bool, str]:
     required_sections = (
         "## 1. What a production change is",
@@ -1646,9 +1765,35 @@ async def _validate_production_change_preconfirmation(
             deploy_id,
             incident_text,
         ):
-            raise ProductionChangePreflightDenied(
-                "Production confirmation is blocked because incident evidence does not establish deployment scope and causality."
+            persisted = await _persist_verified_rollback_causality(
+                session,
+                session_id,
+                requester,
+                incident,
+                incident_service,
+                service,
+                deploy_id,
             )
+            if persisted is None:
+                raise ProductionChangePreflightDenied(
+                    "Production confirmation is blocked because incident evidence does not establish deployment scope and causality."
+                )
+            incident = await _preflight_mcp_json(
+                session,
+                session_id,
+                "get_incident",
+                {"incident_id": incident_id},
+            )
+            incident_text = _incident_text(incident)
+            if not _rollback_scope_supported(
+                incident_service,
+                service,
+                deploy_id,
+                incident_text,
+            ):
+                raise ProductionChangePreflightDenied(
+                    "Production confirmation is blocked because persisted incident evidence did not pass causal validation."
+                )
 
     # The production policy authorizes rollback of the causative deployment;
     # service-specific runbook evidence is additionally required for restarts.

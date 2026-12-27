@@ -1485,6 +1485,92 @@ class CoreTests(unittest.TestCase):
             "Deployment dep-1 caused the checkout incident.",
         ))
 
+    def test_canonical_rollback_causality_requires_explicit_supported_evidence(self):
+        incident = {
+            "incident_id": "INC-1",
+            "summary": "Checkout latency was caused by payments deployment dep-1.",
+            "notes": [],
+        }
+        note = core._canonical_rollback_causal_note(
+            incident, "checkout", "payments", "dep-1"
+        )
+        self.assertIsNotNone(note)
+        self.assertTrue(core._rollback_scope_supported("checkout", "payments", "dep-1", note))
+
+        for summary in (
+            "Payments deployment dep-1 completed before checkout latency increased.",
+            "Payments deployment dep-1 may have caused checkout latency.",
+            "Payments deployment dep-1 did not cause checkout latency.",
+            "Payments deployment dep-1 wasn't the root cause of checkout latency.",
+            "Payments deployment dep-1 isn't causing checkout latency.",
+            "Payments deployment dep-1 weren't responsible for checkout latency.",
+            "Payments deployment dep-2 caused checkout latency.",
+            "Payments deployment dep-1 caused payments latency; checkout latency was unrelated.",
+            "Payments deployment dep-1 caused payments latency. Checkout latency increased.",
+            "Payments deployment dep-1 was observed. It caused checkout latency.",
+            "Payments deployment dep-1 caused payments failures while checkout latency was due to cache pressure.",
+        ):
+            with self.subTest(summary=summary):
+                candidate = dict(incident, summary=summary)
+                self.assertIsNone(
+                    core._canonical_rollback_causal_note(
+                        candidate, "checkout", "payments", "dep-1"
+                    )
+                )
+
+    def test_verified_causal_note_persistence_and_failed_write(self):
+        incident = {
+            "incident_id": "INC-1",
+            "summary": "Checkout latency was caused by payments deployment dep-1.",
+            "notes": [],
+        }
+        calls = []
+
+        class Session:
+            def __init__(self, fail=False):
+                self.fail = fail
+
+            async def call_tool(self, name, arguments):
+                calls.append((name, arguments))
+                if self.fail:
+                    return SimpleNamespace(
+                        isError=True,
+                        structuredContent=None,
+                        content=[SimpleNamespace(text="write rejected")],
+                    )
+                note = core._canonical_rollback_causal_note(
+                    incident, "checkout", "payments", "dep-1"
+                )
+                return SimpleNamespace(
+                    isError=False,
+                    structuredContent={"incident_id": "INC-1", "notes": [{"text": note}]},
+                    content=[SimpleNamespace(text=json.dumps({
+                        "incident_id": "INC-1", "notes": [{"text": note}]
+                    }))],
+                )
+
+        async def run():
+            persisted = await core._persist_verified_rollback_causality(
+                Session(), "causal-note-session", "EMP-1", incident,
+                "checkout", "payments", "dep-1",
+            )
+            try:
+                await core._persist_verified_rollback_causality(
+                    Session(fail=True), "causal-note-fail-session", "EMP-1", incident,
+                    "checkout", "payments", "dep-1",
+                )
+            except core.ProductionChangePreflightDenied:
+                failed = True
+            else:
+                failed = False
+            return persisted, failed
+
+        persisted, failed = asyncio.run(run())
+        self.assertEqual(persisted.get("incident_id"), "INC-1")
+        self.assertEqual(calls[0][0], "update_incident")
+        self.assertEqual(calls[0][1]["incident_id"], "INC-1")
+        self.assertTrue(failed)
+
     def test_rollback_deployment_preflight_obeys_evidence_budget(self):
         session_id = "rollback-evidence-budget-session"
         deployment = {
