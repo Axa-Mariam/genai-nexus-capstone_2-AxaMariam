@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -276,7 +277,8 @@ def rollback_deployment(
     incident_id: str | None = None,
     reason: str | None = None,
 ) -> dict:
-    deployment = backend.get_deployment(deploy_id)
+    deployment_record = backend.get_deployment(deploy_id)
+    deployment = deployment_record if isinstance(deployment_record, Mapping) else {}
     with mutation_execution_guard():
         require_mutation_allowed(
             "rollback_deployment",

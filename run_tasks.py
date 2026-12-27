@@ -1,8 +1,74 @@
 import json
+import ctypes
+import os
 import sys
 from pathlib import Path
 
 from agent.core import respond
+
+
+_PROCESS_JOB = None
+
+
+def _enable_windows_process_tree_cleanup(kernel32=None):
+    """Contain MCP descendants so evaluator termination of this process kills them too."""
+    global _PROCESS_JOB
+    if os.name != "nt":
+        return None
+    if kernel32 is None:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class BasicLimit(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_longlong),
+            ("PerJobUserTimeLimit", ctypes.c_longlong),
+            ("LimitFlags", ctypes.c_uint32),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", ctypes.c_uint32),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", ctypes.c_uint32),
+            ("SchedulingClass", ctypes.c_uint32),
+        ]
+
+    class IoCounters(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_uint64) for name in (
+            "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+            "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+        )]
+
+    class ExtendedLimit(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", BasicLimit),
+            ("IoInfo", IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        raise OSError(ctypes.get_last_error(), "CreateJobObjectW failed")
+    limits = ExtendedLimit()
+    limits.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+        error = ctypes.get_last_error()
+        kernel32.CloseHandle(job)
+        raise OSError(error, "SetInformationJobObject failed")
+    if not kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess()):
+        error = ctypes.get_last_error()
+        kernel32.CloseHandle(job)
+        raise OSError(error, "AssignProcessToJobObject failed; MCP descendants are not contained")
+    _PROCESS_JOB = job
+    return job
+
+
+def _close_windows_process_tree_cleanup():
+    global _PROCESS_JOB
+    if _PROCESS_JOB is not None:
+        job, _PROCESS_JOB = _PROCESS_JOB, None
+        ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(job)
 
 
 def _load_tasks(path: str) -> list[dict]:
@@ -40,7 +106,7 @@ def _load_tasks(path: str) -> list[dict]:
     return tasks
 
 
-def main() -> int:
+def _main_impl() -> int:
     if len(sys.argv) != 3:
         print("Usage: python run_tasks.py <tasks.json> <results.json>", file=sys.stderr)
         return 2
@@ -75,6 +141,20 @@ def main() -> int:
         print(f"Could not write results file {results_path}: {exc}", file=sys.stderr)
         return 1
     return 0
+
+
+def main() -> int:
+    try:
+        _enable_windows_process_tree_cleanup()
+    except OSError as exc:
+        # Some hosts place the runner in a non-nestable job. MCP stdio is still
+        # parent-owned, so process termination closes the pipe and the server
+        # exits on EOF; do not turn a containment limitation into zero task calls.
+        print(f"Windows job containment unavailable; MCP will shut down on stdio EOF: {exc}", file=sys.stderr)
+    try:
+        return _main_impl()
+    finally:
+        _close_windows_process_tree_cleanup()
 
 
 if __name__ == "__main__":

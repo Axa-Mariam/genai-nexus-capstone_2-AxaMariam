@@ -44,9 +44,9 @@ Dependencies are listed in `requirements.txt`. Copy `.env.example` to `.env` and
 
 - `GEMINI_API_KEY`: API key used by the Google GenAI client.
 - `GEMINI_MODEL`: optional Gemini model override. `agent/core.py` defaults to `gemini-3.5-flash-lite` when unset.
+- `VELDRA_MAX_LOG_TEXT_CHARS`: maximum serialized `search_logs` result text passed into Gemini history; defaults to 24,000 characters. Oversized results are marked as partial and prioritize causal/error evidence.
 - `VELDRA_TRUSTED_EMPLOYEE_ID`: optional static configuration used as a compensating authorization control.
 
-`GEMINI_MODEL` is read by the implementation but is not listed in the current `.env.example`.
 `VELDRA_TRUSTED_EMPLOYEE_ID` is not proof of the current caller's identity. Do not put real secrets in tracked
 files or in `.env.example`.
 

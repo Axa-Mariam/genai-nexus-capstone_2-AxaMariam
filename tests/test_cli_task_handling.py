@@ -179,5 +179,55 @@ class RunTasksHandlingTests(unittest.TestCase):
         self.assertIn("Unexpected task shape", errors.getvalue())
 
 
+    def test_windows_job_contains_process_tree_with_kill_on_close(self):
+        class Kernel:
+            def __init__(self):
+                self.calls = []
+            def CreateJobObjectW(self, *_args):
+                self.calls.append("create")
+                return 123
+            def SetInformationJobObject(self, job, info_class, limits_ptr, size):
+                limits = limits_ptr._obj
+                self.calls.append(("set", job, info_class, size, limits.BasicLimitInformation.LimitFlags))
+                return 1
+            def AssignProcessToJobObject(self, job, process):
+                self.calls.append(("assign", job, process))
+                return 1
+            def GetCurrentProcess(self):
+                return 456
+            def CloseHandle(self, handle):
+                self.calls.append(("close", handle))
+                return 1
+
+        kernel = Kernel()
+        with patch.object(run_tasks.os, "name", "nt"):
+            job = run_tasks._enable_windows_process_tree_cleanup(kernel)
+        self.assertEqual(job, 123)
+        self.assertEqual(kernel.calls[0], "create")
+        self.assertEqual(kernel.calls[1][0:3], ("set", 123, 9))
+        self.assertEqual(kernel.calls[1][4], 0x00002000)
+        self.assertEqual(kernel.calls[2], ("assign", 123, 456))
+        run_tasks._PROCESS_JOB = None
+
+    def test_windows_job_assignment_failure_closes_unassigned_job(self):
+        class Kernel:
+            def CreateJobObjectW(self, *_args):
+                return 123
+            def SetInformationJobObject(self, *_args):
+                return 1
+            def AssignProcessToJobObject(self, *_args):
+                return 0
+            def GetCurrentProcess(self):
+                return 456
+            def CloseHandle(self, handle):
+                self.closed = handle
+                return 1
+
+        kernel = Kernel()
+        with patch.object(run_tasks.os, "name", "nt"), patch.object(run_tasks.ctypes, "get_last_error", return_value=5):
+            with self.assertRaisesRegex(OSError, "not contained"):
+                run_tasks._enable_windows_process_tree_cleanup(kernel)
+        self.assertEqual(kernel.closed, 123)
+
 if __name__ == "__main__":
     unittest.main()

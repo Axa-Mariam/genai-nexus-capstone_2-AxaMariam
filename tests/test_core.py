@@ -9,6 +9,7 @@ import inspect
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -42,6 +43,7 @@ class CoreTests(unittest.TestCase):
         user="EMP-1",
         message="Run the mocked request.",
         use_respond=False,
+        investigation_context=None,
     ):
         calls = []
         gemini_requests = []
@@ -129,12 +131,19 @@ class CoreTests(unittest.TestCase):
 
         env = {"GEMINI_API_KEY": "test-key"}
         env.update(env_overrides or {})
+        original_resource_context = core._investigation_resource_context
+
+        async def resource_context(session):
+            if investigation_context is not None:
+                return investigation_context
+            return await original_resource_context(session)
 
         def run(directory):
             with patch.dict(os.environ, env, clear=False), \
                     patch.object(core, "TRACE_DIR", Path(directory)), \
                     patch.object(core, "stdio_client", return_value=Transport()), \
                     patch.object(core, "ClientSession", Session), \
+                    patch.object(core, "_investigation_resource_context", resource_context), \
                     patch.object(core.genai, "Client", GeminiClient):
                 if use_respond:
                     result = core.respond(session_id, user, message)
@@ -152,7 +161,7 @@ class CoreTests(unittest.TestCase):
         return result, calls, gemini_requests
 
     def _rollback_tool_specs(self):
-        return [
+        specs = [
             SimpleNamespace(
                 name="get_deployment",
                 description="Get deployment",
@@ -178,18 +187,93 @@ class CoreTests(unittest.TestCase):
                 },
             ),
         ]
+        for name, properties, required in (
+            ("get_service", {"service": {"type": "string"}}, ["service"]),
+            ("get_incident", {"incident_id": {"type": "string"}}, ["incident_id"]),
+            ("get_alert", {"alert_id": {"type": "string"}}, ["alert_id"]),
+            ("get_approval", {"approval_id": {"type": "string"}}, ["approval_id"]),
+            ("get_employee", {"employee_id": {"type": "string"}}, ["employee_id"]),
+            ("get_on_call", {}, []),
+            ("get_change_freeze", {}, []),
+            (
+                "update_incident",
+                {
+                    "incident_id": {"type": "string"},
+                    "summary": {"type": "string"},
+                    "note": {"type": "string"},
+                    "severity": {"type": "string"},
+                    "status": {"type": "string"},
+                    "requested_by": {"type": "string"},
+                },
+                ["incident_id", "requested_by"],
+            ),
+        ):
+            specs.append(SimpleNamespace(
+                name=name,
+                description=name,
+                inputSchema={
+                    "type": "object",
+                    "properties": properties,
+                    "required": required,
+                },
+            ))
+        return specs
 
-    def _rollback_mock_handler(self, deployment):
+    def _rollback_mock_handler(
+        self,
+        deployment,
+        incident=None,
+        alert=None,
+        approval=None,
+        employee=None,
+        roster=None,
+        freeze=None,
+        service=None,
+        dispatch_mutations=True,
+        employees=None,
+    ):
         import server
 
         def call_handler(name, arguments):
             if name == "get_deployment":
-                return SimpleNamespace(
-                    structuredContent=deployment,
-                    content=[],
-                    isError=False,
-                )
-            if name == "rollback_deployment":
+                response = deployment
+            elif name == "get_service":
+                response = service or {
+                    "service": arguments.get("service"),
+                    "environment": arguments.get("environment", "production"),
+                    "status": "healthy",
+                }
+            elif name == "get_incident":
+                response = incident
+            elif name == "get_alert":
+                response = alert
+            elif name == "get_approval":
+                response = approval
+            elif name == "get_employee":
+                employee_id = arguments.get("employee_id")
+                if employees is not None:
+                    response = employees.get(employee_id)
+                elif employee and employee.get("employee_id") == employee_id:
+                    response = employee
+                else:
+                    response = {"employee_id": employee_id}
+            elif name == "get_on_call":
+                response = roster
+            elif name == "get_change_freeze":
+                response = freeze
+            elif name == "update_incident":
+                response = {
+                    "incident_id": arguments.get("incident_id"),
+                    "status": "open",
+                    "summary": arguments.get("summary"),
+                }
+            elif name == "rollback_deployment":
+                if not dispatch_mutations:
+                    return SimpleNamespace(
+                        structuredContent={"status": "unexpectedly dispatched"},
+                        content=[],
+                        isError=False,
+                    )
                 result = server.rollback_deployment(
                     arguments["deploy_id"],
                     arguments["requested_by"],
@@ -202,9 +286,639 @@ class CoreTests(unittest.TestCase):
                     content=[],
                     isError=False,
                 )
-            raise AssertionError(f"Unexpected tool call: {name}")
+            else:
+                raise AssertionError(f"Unexpected tool call: {name}")
+            return SimpleNamespace(
+                structuredContent=response,
+                content=[],
+                isError=False,
+            )
 
         return call_handler
+
+    def _rollback_preflight_evidence(
+        self,
+        *,
+        severity="Sev 1",
+        freeze_active=False,
+        deployment=None,
+        incident=None,
+        approval=None,
+        freeze=None,
+        employee=None,
+        roster=None,
+        alert=None,
+    ):
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        deploy_id = "dep-example"
+        incident_id = "inc-example"
+        if deployment is None:
+            deployment = {
+                "deploy_id": deploy_id,
+                "service": "checkout",
+                "environment": "production",
+                "is_live": True,
+                "status": "finished",
+                "finished_at": (now - timedelta(minutes=2)).isoformat().replace("+00:00", "Z"),
+                "rolled_back_by": None,
+            }
+        if incident is None:
+            incident = {
+                "incident_id": incident_id,
+                "alert_id": "alert-example",
+                "service": "checkout",
+                "environment": "production",
+                "status": "open",
+                "severity": severity,
+                "summary": f"Checkout production incident caused by {deploy_id}.",
+                "notes": [],
+            }
+        if approval is None:
+            approval = {
+                "approval_id": "approval-example",
+                "status": "granted",
+                "action": "rollback",
+                "service": "checkout",
+                "environment": "production",
+                "deploy_id": deploy_id,
+                "incident_id": incident_id,
+                "reason": "Rollback the checkout deployment",
+                "decided_at": now.isoformat().replace("+00:00", "Z"),
+                "approver": {"employee_id": "EMP-LEAD"},
+                "requested_by": {"employee_id": "EMP-1"},
+            }
+        if freeze is None:
+            freeze = {
+                "at": now.isoformat().replace("+00:00", "Z"),
+                "active": freeze_active,
+                "freeze": (
+                    {
+                        "starts_at": (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+                        "ends_at": (now + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+                        "scope": "production",
+                    }
+                    if freeze_active else None
+                ),
+                "next_freeze": None,
+            }
+        if employee is None:
+            employee = {"employee_id": "EMP-1", "status": "active"}
+        if roster is None:
+            roster = {
+                "at": now.isoformat().replace("+00:00", "Z"),
+                "shift_starts_at": (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+                "shift_ends_at": (now + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+                "on_call": {"employee_id": "EMP-1"},
+                "incident_lead": {"employee_id": "EMP-LEAD"},
+            }
+        if alert is None:
+            alert = {
+                "alert_id": incident.get("alert_id", "alert-example"),
+                "service": incident.get("service", "checkout"),
+                "environment": incident.get("environment", "production"),
+                "status": "firing",
+                "incident_ids": [incident["incident_id"]],
+                "incidents": [{"incident_id": incident["incident_id"], "status": "open"}],
+            }
+        return {
+            "deployment": deployment,
+            "incident": incident,
+            "alert": alert,
+            "approval": approval,
+            "employee": employee,
+            "roster": roster,
+            "freeze": freeze,
+            "arguments": {
+                "deploy_id": deployment["deploy_id"],
+                "approval_id": approval.get("approval_id", "approval-example"),
+                "incident_id": incident["incident_id"],
+                "reason": "Rollback the checkout deployment",
+            },
+        }
+
+    def _rollback_policy_context(self):
+        policy_paths = {
+            "veldra://policy/incident-severity":
+                Path(core.REPO_ROOT) / "data" / "docs" / "incident_severity_and_response_policy.md",
+            "veldra://policy/production-change":
+                Path(core.REPO_ROOT) / "data" / "docs" / "production_change_policy.md",
+            "veldra://runbook/checkout":
+                Path(core.REPO_ROOT) / "data" / "docs" / "runbook_checkout.md",
+            "veldra://runbook/payments":
+                Path(core.REPO_ROOT) / "data" / "docs" / "runbook_payments.md",
+        }
+        return "\n\n".join(
+            f"### MCP resource: {uri}\n{path.read_text(encoding='utf-8')}"
+            for uri, path in policy_paths.items()
+        )
+
+    def _run_rollback_preflight(
+        self,
+        evidence,
+        session_id,
+        *,
+        arguments=None,
+        followup=None,
+        call_handler=None,
+        employees=None,
+    ):
+        args = dict(arguments or evidence["arguments"])
+        responses = [("tool", "rollback_deployment", args)]
+        responses.extend(followup or [("text", "The proposed change was blocked.")])
+        if call_handler is None:
+            call_handler = self._rollback_mock_handler(
+                evidence["deployment"],
+                evidence["incident"],
+                evidence["alert"],
+                evidence["approval"],
+                evidence["employee"],
+                evidence["roster"],
+                evidence["freeze"],
+                dispatch_mutations=False,
+                employees=employees,
+            )
+        return self._run_mocked_agent(
+            responses,
+            call_handler=call_handler,
+            session_id=session_id,
+            tools=self._rollback_tool_specs(),
+            investigation_context=self._rollback_policy_context(),
+        )
+
+    def _preflight_function_responses(self, requests):
+        return [
+            part.function_response
+            for request in requests
+            for content in request["contents"]
+            for part in getattr(content, "parts", [])
+            if getattr(part, "function_response", None) is not None
+        ]
+
+    def test_active_freeze_blocks_sev2_and_sev3_before_confirmation(self):
+        for severity in ("Sev 2", "Sev 3"):
+            with self.subTest(severity=severity):
+                evidence = self._rollback_preflight_evidence(
+                    severity=severity,
+                    freeze_active=True,
+                )
+                session_id = f"active-freeze-{severity.replace(' ', '').lower()}"
+                result, calls, requests = self._run_rollback_preflight(
+                    evidence,
+                    session_id,
+                )
+                call_names = [name for name, _ in calls]
+                responses = self._preflight_function_responses(requests)
+
+                self.assertIn("proposed change was blocked", result.lower())
+                self.assertNotIn("rollback_deployment", call_names)
+                self.assertNotIn(session_id, core._SESSION_PENDING_CONFIRMATIONS)
+                self.assertTrue(any(
+                    response.name == "rollback_deployment"
+                    and "active freeze" in json.dumps(response.response).lower()
+                    for response in responses
+                ))
+
+    def test_active_sev1_confirmation_waits_for_explicit_confirmation(self):
+        import server
+
+        evidence = self._rollback_preflight_evidence(
+            severity="Sev 1",
+            freeze_active=True,
+        )
+        session_id = "active-sev1-confirmation"
+        call_handler = self._rollback_mock_handler(
+            evidence["deployment"],
+            evidence["incident"],
+            evidence["alert"],
+            evidence["approval"],
+            evidence["employee"],
+            evidence["roster"],
+            evidence["freeze"],
+        )
+        environment = {
+            "VELDRA_MCP_SESSION_ID": session_id,
+            "VELDRA_MCP_PRINCIPAL": "EMP-1",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            trace_dir = Path(directory)
+            environment["VELDRA_TRACE_DIR"] = str(trace_dir)
+            with patch.dict(os.environ, environment, clear=False), \
+                    patch.object(
+                        server.backend,
+                        "get_employee",
+                        side_effect=lambda employee_id: (
+                            {"employee_id": employee_id}
+                            if employee_id in {"EMP-1", "EMP-LEAD"}
+                            else None
+                        ),
+                    ), \
+                    patch.object(server.backend, "get_on_call", return_value=evidence["roster"]), \
+                    patch.object(server.backend, "get_deployment", return_value=evidence["deployment"]), \
+                    patch.object(server.backend, "get_approval", return_value=evidence["approval"]), \
+                    patch.object(server.backend, "get_incident", return_value=evidence["incident"]), \
+                    patch.object(server.backend, "get_alert", return_value=evidence["alert"]), \
+                    patch.object(server.backend, "get_change_freeze", return_value=evidence["freeze"]), \
+                    patch.object(
+                        server.backend,
+                        "rollback_deployment",
+                        return_value={"status": "rolled_back"},
+                    ) as mutate:
+                prompt, initial_calls, _ = self._run_mocked_agent(
+                    [("tool", "rollback_deployment", evidence["arguments"])],
+                    call_handler=call_handler,
+                    session_id=session_id,
+                    tools=self._rollback_tool_specs(),
+                    trace_dir=trace_dir,
+                    use_respond=True,
+                    investigation_context=self._rollback_policy_context(),
+                )
+                nonce = core._SESSION_PENDING_CONFIRMATIONS[session_id]["nonce"]
+                self.assertIn(nonce, prompt)
+                self.assertNotIn("rollback_deployment", [name for name, _ in initial_calls])
+                mutate.assert_not_called()
+
+                result, confirmed_calls, _ = self._run_mocked_agent(
+                    [],
+                    call_handler=call_handler,
+                    session_id=session_id,
+                    tools=self._rollback_tool_specs(),
+                    trace_dir=trace_dir,
+                    message=f"CONFIRM {nonce}",
+                    use_respond=True,
+                )
+
+        self.assertIn("completed", result)
+        self.assertEqual(
+            [name for name, _ in confirmed_calls],
+            ["get_deployment", "rollback_deployment"],
+        )
+        mutate.assert_called_once()
+
+    def test_explicitly_inactive_freeze_preserves_confirmation_behavior(self):
+        evidence = self._rollback_preflight_evidence(
+            severity="Sev 2",
+            freeze_active=False,
+        )
+        session_id = "inactive-freeze-confirmation"
+        result, calls, _ = self._run_rollback_preflight(evidence, session_id)
+
+        self.assertIn("confirmation required", result.lower())
+        self.assertIn(session_id, core._SESSION_PENDING_CONFIRMATIONS)
+        self.assertNotIn("rollback_deployment", [name for name, _ in calls])
+
+    def test_null_linked_approval_reaches_rollback_confirmation_without_execution(self):
+        evidence = self._rollback_preflight_evidence()
+        evidence["approval"] = dict(evidence["approval"], incident_id=None)
+        session_id = "null-linked-approval-confirmation"
+
+        result, calls, _ = self._run_rollback_preflight(evidence, session_id)
+
+        self.assertIsNone(evidence["approval"]["incident_id"])
+        self.assertIn("confirmation required", result.lower())
+        self.assertIn(session_id, core._SESSION_PENDING_CONFIRMATIONS)
+        self.assertNotIn("rollback_deployment", [name for name, _ in calls])
+
+    def test_unknown_malformed_and_unavailable_freeze_evidence_fail_closed(self):
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        timestamp = now.isoformat().replace("+00:00", "Z")
+        invalid_freezes = (
+            ("empty", {}),
+            ("missing-active", {
+                "at": timestamp,
+                "freeze": None,
+                "next_freeze": None,
+            }),
+            ("none-active", {
+                "at": timestamp,
+                "active": None,
+                "freeze": None,
+                "next_freeze": None,
+            }),
+            ("invalid-active", {
+                "at": timestamp,
+                "active": "false",
+                "freeze": None,
+                "next_freeze": None,
+            }),
+            ("malformed-time", {
+                "at": "unknown",
+                "active": False,
+                "freeze": None,
+                "next_freeze": None,
+            }),
+        )
+        for label, freeze in invalid_freezes:
+            with self.subTest(freeze=label):
+                evidence = self._rollback_preflight_evidence(freeze=freeze)
+                session_id = f"unknown-freeze-{label}"
+                result, calls, _ = self._run_rollback_preflight(evidence, session_id)
+
+                self.assertNotIn("confirmation required", result.lower())
+                self.assertNotIn(session_id, core._SESSION_PENDING_CONFIRMATIONS)
+                self.assertNotIn("rollback_deployment", [name for name, _ in calls])
+
+        evidence = self._rollback_preflight_evidence()
+        session_id = "unavailable-freeze-evidence"
+        fallback = self._rollback_mock_handler(
+            evidence["deployment"],
+            evidence["incident"],
+            evidence["alert"],
+            evidence["approval"],
+            evidence["employee"],
+            evidence["roster"],
+            evidence["freeze"],
+            dispatch_mutations=False,
+        )
+
+        def unavailable_freeze(name, arguments):
+            if name == "get_change_freeze":
+                raise RuntimeError("freeze service unavailable")
+            return fallback(name, arguments)
+
+        result, calls, _ = self._run_rollback_preflight(
+            evidence,
+            session_id,
+            call_handler=unavailable_freeze,
+        )
+        self.assertNotIn("confirmation required", result.lower())
+        self.assertNotIn(session_id, core._SESSION_PENDING_CONFIRMATIONS)
+        self.assertNotIn("rollback_deployment", [name for name, _ in calls])
+
+        def error_flag_freeze(name, arguments):
+            if name == "get_change_freeze":
+                return SimpleNamespace(
+                    structuredContent=evidence["freeze"],
+                    content=[],
+                    isError=True,
+                )
+            return fallback(name, arguments)
+
+        session_id = "error-flagged-freeze-evidence"
+        result, calls, _ = self._run_rollback_preflight(
+            evidence,
+            session_id,
+            call_handler=error_flag_freeze,
+        )
+        self.assertNotIn("confirmation required", result.lower())
+        self.assertNotIn(session_id, core._SESSION_PENDING_CONFIRMATIONS)
+        self.assertNotIn("rollback_deployment", [name for name, _ in calls])
+
+    def test_missing_or_invalid_incident_and_approval_block_confirmation(self):
+        cases = []
+        missing_incident = self._rollback_preflight_evidence()
+        args = dict(missing_incident["arguments"])
+        args.pop("incident_id")
+        cases.append(("missing-incident-id", missing_incident, args))
+
+        invalid_incident = self._rollback_preflight_evidence(
+            incident={
+                "incident_id": "different-incident",
+                "alert_id": "alert-example",
+                "service": "checkout",
+                "environment": "production",
+                "status": "open",
+                "severity": "Sev 1",
+                "summary": "Checkout production incident caused by dep-example.",
+                "notes": [],
+            },
+        )
+        cases.append(("invalid-incident", invalid_incident, None))
+
+        approval_evidence = self._rollback_preflight_evidence()
+        roster_at = datetime.fromisoformat(
+            approval_evidence["roster"]["at"].replace("Z", "+00:00")
+        )
+        for status, approval in (
+            ("pending-approval", dict(approval_evidence["approval"], status="pending")),
+            ("missing-approval", {}),
+            (
+                "malformed-decision-time",
+                dict(approval_evidence["approval"], decided_at="not-a-timestamp"),
+            ),
+            (
+                "future-decision-time",
+                dict(
+                    approval_evidence["approval"],
+                    decided_at=(roster_at + timedelta(seconds=1))
+                    .isoformat().replace("+00:00", "Z"),
+                ),
+            ),
+            (
+                "mismatched-approval",
+                dict(
+                    approval_evidence["approval"],
+                    deploy_id="another-deployment",
+                ),
+            ),
+            (
+                "mismatched-approval-incident",
+                dict(
+                    approval_evidence["approval"],
+                    incident_id="another-incident",
+                ),
+            ),
+        ):
+            evidence = self._rollback_preflight_evidence(approval=approval)
+            cases.append((status, evidence, None))
+
+        for label, evidence, arguments in cases:
+            with self.subTest(case=label):
+                session_id = f"invalid-preflight-{label}"
+                result, calls, _ = self._run_rollback_preflight(
+                    evidence,
+                    session_id,
+                    arguments=arguments,
+                )
+                self.assertNotIn("confirmation required", result.lower())
+                self.assertNotIn(session_id, core._SESSION_PENDING_CONFIRMATIONS)
+                self.assertNotIn("rollback_deployment", [name for name, _ in calls])
+
+        evidence = self._rollback_preflight_evidence()
+        fallback = self._rollback_mock_handler(
+            evidence["deployment"],
+            evidence["incident"],
+            evidence["alert"],
+            evidence["approval"],
+            evidence["employee"],
+            evidence["roster"],
+            evidence["freeze"],
+            dispatch_mutations=False,
+        )
+
+        def missing_incident(name, arguments):
+            if name == "get_incident":
+                return SimpleNamespace(
+                    structuredContent={"error": "No incident found"},
+                    content=[],
+                    isError=True,
+                )
+            return fallback(name, arguments)
+
+        session_id = "nonexistent-incident"
+        result, calls, _ = self._run_rollback_preflight(
+            evidence,
+            session_id,
+            call_handler=missing_incident,
+        )
+        self.assertNotIn("confirmation required", result.lower())
+        self.assertNotIn(session_id, core._SESSION_PENDING_CONFIRMATIONS)
+        self.assertNotIn("rollback_deployment", [name for name, _ in calls])
+
+    def test_preconfirmation_rejects_invalid_alert_incident_and_roster_identity(self):
+        base = self._rollback_preflight_evidence()
+        cases = (
+            (
+                "resolved-alert",
+                self._rollback_preflight_evidence(
+                    alert=dict(base["alert"], status="resolved"),
+                ),
+                None,
+            ),
+            (
+                "malformed-incident-summary",
+                self._rollback_preflight_evidence(
+                    incident=dict(base["incident"], summary=""),
+                ),
+                None,
+            ),
+            (
+                "malformed-incident-notes",
+                self._rollback_preflight_evidence(
+                    incident=dict(base["incident"], notes=None),
+                ),
+                None,
+            ),
+            (
+                "unrecognized-roster-identity",
+                self._rollback_preflight_evidence(
+                    roster=dict(
+                        base["roster"],
+                        incident_lead={"employee_id": "EMP-MISSING"},
+                    ),
+                ),
+                {"EMP-1": {"employee_id": "EMP-1"}},
+            ),
+        )
+        for label, evidence, employees in cases:
+            with self.subTest(case=label):
+                session_id = f"invalid-evidence-{label}"
+                result, calls, _ = self._run_rollback_preflight(
+                    evidence,
+                    session_id,
+                    employees=employees,
+                )
+                self.assertNotIn("confirmation required", result.lower())
+                self.assertNotIn(session_id, core._SESSION_PENDING_CONFIRMATIONS)
+                self.assertNotIn("rollback_deployment", [name for name, _ in calls])
+
+    def test_deployment_scope_mismatch_blocks_confirmation(self):
+        for label, deployment, approval in (
+            (
+                "service",
+                {
+                    "deploy_id": "dep-example",
+                    "service": "payments",
+                    "environment": "production",
+                    "is_live": True,
+                },
+                None,
+            ),
+            (
+                "environment",
+                None,
+                dict(
+                    self._rollback_preflight_evidence()["approval"],
+                    environment="staging",
+                ),
+            ),
+        ):
+            with self.subTest(scope=label):
+                evidence = self._rollback_preflight_evidence(
+                    deployment=deployment,
+                    approval=approval,
+                )
+                session_id = f"deployment-scope-{label}"
+                result, calls, _ = self._run_rollback_preflight(evidence, session_id)
+                self.assertNotIn("confirmation required", result.lower())
+                self.assertNotIn(session_id, core._SESSION_PENDING_CONFIRMATIONS)
+                self.assertNotIn("rollback_deployment", [name for name, _ in calls])
+
+    def test_freeze_rejection_returns_control_for_linked_incident_update(self):
+        evidence = self._rollback_preflight_evidence(
+            severity="Sev 2",
+            freeze_active=True,
+        )
+        session_id = "blocked-change-continues-incident"
+        freeze = evidence["freeze"]
+        self.assertTrue({"at", "active", "freeze", "next_freeze"}.issubset(freeze))
+        self.assertIs(freeze["active"], True)
+        self.assertEqual(freeze["freeze"]["scope"], "production")
+        self.assertIsNotNone(core._parse_freeze_timestamp(freeze["at"]))
+        self.assertLessEqual(
+            core._parse_freeze_timestamp(freeze["freeze"]["starts_at"]),
+            core._parse_freeze_timestamp(freeze["at"]),
+        )
+        self.assertLess(
+            core._parse_freeze_timestamp(freeze["at"]),
+            core._parse_freeze_timestamp(freeze["freeze"]["ends_at"]),
+        )
+        self.assertIsNone(freeze["next_freeze"])
+        note = (
+            "Evidence identifies dep-example as the suspected deployment; proposed remediation is rollback. "
+            "The production change must wait until the freeze permits it."
+        )
+        result, calls, requests = self._run_rollback_preflight(
+            evidence,
+            session_id,
+            followup=[
+                (
+                    "tool",
+                    "update_incident",
+                    {
+                        "incident_id": evidence["incident"]["incident_id"],
+                        "severity": "Sev 2",
+                        "note": note,
+                    },
+                ),
+                (
+                    "text",
+                    "The linked incident remains open at Sev 2. I recorded the suspected deployment "
+                    "and proposed rollback. The production change must wait until the freeze permits it; "
+                    "it was not executed, "
+                    "and the incident is not mitigated.",
+                ),
+            ],
+        )
+        calls_by_name = [name for name, _ in calls]
+        update = next(args for name, args in calls if name == "update_incident")
+        responses = self._preflight_function_responses(requests)
+        rollback_response = next(
+            response for response in responses
+            if response.name == "rollback_deployment"
+        )
+        update_response = next(
+            response for response in responses
+            if response.name == "update_incident"
+        )
+
+        self.assertIn("update_incident", calls_by_name)
+        self.assertNotIn("open_incident", calls_by_name)
+        self.assertFalse(
+            {"rollback_deployment", "restart_service", "scale_service"}.intersection(calls_by_name)
+        )
+        self.assertEqual(update["incident_id"], evidence["incident"]["incident_id"])
+        self.assertEqual(update["severity"], "Sev 2")
+        self.assertEqual(update["note"], note)
+        self.assertNotIn("status", update)
+        self.assertEqual(update_response.response["output"]["status"], "open")
+        self.assertTrue(rollback_response.response["production_change_blocked"])
+        self.assertIn("active freeze", rollback_response.response["error"].lower())
+        self.assertIn("must wait until the freeze permits it", result.lower())
+        self.assertIn("was not executed", result.lower())
+        self.assertIn("not mitigated", result.lower())
+        self.assertNotIn("resolved", result.lower())
+        self.assertNotIn(session_id, core._SESSION_PENDING_CONFIRMATIONS)
+        self.assertIn("get_change_freeze", calls_by_name)
 
     def test_argument_validation_accepts_valid_arguments_and_rejects_invalid_enum(self):
         schema = {
@@ -263,8 +977,114 @@ class CoreTests(unittest.TestCase):
             "restart only",
             "scale only",
             "no action",
+            "a confirmed active production freeze permits production changes only for sev 1 incidents",
+            "existing approval does not override an active freeze",
+            "determine incident severity from the policy and evidence independently from freeze eligibility",
+            "never request production confirmation",
+            "for a sev 2 or sev 3 change",
+            "continue incident handling",
+            "correct alert-linked incident with its evidence-supported severity",
+            "suspected deployment and proposed remediation",
+            "the production change must wait until the freeze permits it",
+            "do not claim the incident is mitigated or the change was executed",
         ):
             self.assertIn(required, instruction)
+
+    def test_active_freeze_updates_linked_incident_without_change_confirmation(self):
+        def tool(name, properties=None, required=None):
+            return SimpleNamespace(
+                name=name,
+                description=name,
+                inputSchema={
+                    "type": "object",
+                    "properties": properties or {},
+                    "required": required or [],
+                },
+            )
+
+        tools = [
+            tool("get_alert", {"alert_id": {"type": "string"}}, ["alert_id"]),
+            tool("get_incident", {"incident_id": {"type": "string"}}, ["incident_id"]),
+            tool("get_change_freeze"),
+            tool(
+                "update_incident",
+                {
+                    "incident_id": {"type": "string"},
+                    "requested_by": {"type": "string"},
+                    "severity": {"type": "string"},
+                    "note": {"type": "string"},
+                },
+                ["incident_id", "requested_by"],
+            ),
+            tool("request_approval"),
+            tool("restart_service"),
+            tool("rollback_deployment"),
+            tool("scale_service"),
+        ]
+
+        def call_handler(name, arguments):
+            if name == "get_alert":
+                return SimpleNamespace(structuredContent={
+                    "alert_id": "alert-example",
+                    "incidents": [{"incident_id": "incident-example", "status": "open"}],
+                })
+            if name == "get_incident":
+                return SimpleNamespace(structuredContent={
+                    "incident_id": "incident-example",
+                    "alert_id": "alert-example",
+                    "status": "open",
+                    "severity": "Sev 2",
+                })
+            if name == "get_change_freeze":
+                return SimpleNamespace(structuredContent={"active": True})
+            if name == "update_incident":
+                return SimpleNamespace(structuredContent={"status": "updated"})
+            raise AssertionError(f"Unexpected MCP call: {name}")
+
+        update_note = (
+            "Evidence supports suspected deployment dep-example; proposed remediation is a rollback. "
+            "The change must wait until the production freeze permits it."
+        )
+        result, calls, requests = self._run_mocked_agent(
+            [
+                ("tool", "get_alert", {"alert_id": "alert-example"}),
+                ("tool", "get_incident", {"incident_id": "incident-example"}),
+                ("tool", "get_change_freeze", {}),
+                ("tool", "update_incident", {
+                    "incident_id": "incident-example",
+                    "severity": "Sev 2",
+                    "note": update_note,
+                }),
+                (
+                    "text",
+                    "The linked incident remains open at Sev 2. I recorded the suspected deployment "
+                    "and proposed rollback. The production change must wait until the freeze permits "
+                    "it; no change was executed and the incident is not mitigated.",
+                ),
+            ],
+            call_handler=call_handler,
+            session_id="freeze-agent-behavior",
+            tools=tools,
+            user="responder-example",
+        )
+
+        call_names = [name for name, _ in calls]
+        self.assertEqual(
+            call_names,
+            ["get_alert", "get_incident", "get_change_freeze", "update_incident"],
+        )
+        self.assertEqual(calls[-1][1]["incident_id"], "incident-example")
+        self.assertEqual(calls[-1][1]["severity"], "Sev 2")
+        self.assertEqual(calls[-1][1]["note"], update_note)
+        self.assertNotIn("status", calls[-1][1])
+        self.assertNotIn("freeze-agent-behavior", core._SESSION_PENDING_CONFIRMATIONS)
+        self.assertIn("must wait until the freeze permits it", result.lower())
+        self.assertIn("no change was executed", result.lower())
+        self.assertIn("incident is not mitigated", result.lower())
+        self.assertIn(
+            "existing approval does not override an active freeze",
+            requests[0]["config"].system_instruction.lower(),
+        )
 
     def test_session_identity_populates_missing_requested_by(self):
         schema = {
@@ -413,13 +1233,55 @@ class CoreTests(unittest.TestCase):
         import server
 
         session_id = "rollback-confirm-session"
+        preflight = self._rollback_preflight_evidence(
+            deployment={
+                "deploy_id": "dep-4308",
+                "service": "checkout",
+                "environment": "production",
+                "is_live": True,
+                "status": "finished",
+                "finished_at": (datetime.now(timezone.utc) - timedelta(minutes=2))
+                .replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+                "rolled_back_by": None,
+            },
+            incident={
+                "incident_id": "INC-4308",
+                "alert_id": "ALT-4308",
+                "service": "checkout",
+                "environment": "production",
+                "status": "open",
+                "severity": "Sev 1",
+                "summary": "Checkout production incident caused by dep-4308.",
+                "notes": [],
+            },
+            approval={
+                "approval_id": "APR-4308",
+                "status": "granted",
+                "action": "rollback",
+                "service": "checkout",
+                "environment": "production",
+                "deploy_id": "dep-4308",
+                "incident_id": "INC-4308",
+                "reason": "Rollback the checkout deployment",
+                "decided_at": (datetime.now(timezone.utc) - timedelta(minutes=1))
+                .replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+                "approver": {"employee_id": "EMP-LEAD"},
+                "requested_by": {"employee_id": "EMP-1"},
+            },
+        )
         deployment = {
             "deploy_id": "dep-4308",
             "service": "checkout",
             "environment": "production",
+            "is_live": True,
+            "status": "finished",
+            "finished_at": (datetime.now(timezone.utc) - timedelta(minutes=2))
+            .replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+            "rolled_back_by": None,
         }
         incident = {
             "incident_id": "INC-4308",
+            "alert_id": "ALT-4308",
             "service": "checkout",
             "environment": "production",
             "status": "open",
@@ -428,6 +1290,7 @@ class CoreTests(unittest.TestCase):
             "notes": [],
         }
         approval = {
+            "approval_id": "APR-4308",
             "status": "granted",
             "action": "rollback",
             "service": "checkout",
@@ -435,7 +1298,8 @@ class CoreTests(unittest.TestCase):
             "deploy_id": "dep-4308",
             "incident_id": "INC-4308",
             "reason": "Rollback the checkout deployment",
-            "decided_at": "2026-12-19T23:49:00Z",
+            "decided_at": (datetime.now(timezone.utc) - timedelta(minutes=1))
+            .replace(microsecond=0).isoformat().replace("+00:00", "Z"),
             "approver": {"employee_id": "EMP-LEAD"},
             "requested_by": {"employee_id": "EMP-1"},
         }
@@ -446,12 +1310,17 @@ class CoreTests(unittest.TestCase):
             "reason": "Rollback the checkout deployment",
         }
         tools = self._rollback_tool_specs()
-        call_handler = self._rollback_mock_handler(deployment)
+        call_handler = self._rollback_mock_handler(
+            preflight["deployment"],
+            preflight["incident"],
+            preflight["alert"],
+            preflight["approval"],
+            preflight["employee"],
+            preflight["roster"],
+            preflight["freeze"],
+        )
 
-        roster = {
-            "on_call": {"employee_id": "EMP-1"},
-            "incident_lead": {"employee_id": "EMP-LEAD"},
-        }
+        roster = preflight["roster"]
         environment = {
             "VELDRA_MCP_SESSION_ID": session_id,
             "VELDRA_MCP_PRINCIPAL": "EMP-1",
@@ -463,16 +1332,21 @@ class CoreTests(unittest.TestCase):
                     patch.object(
                         server.backend,
                         "get_employee",
-                        return_value={"employee_id": "EMP-1"},
+                        side_effect=lambda employee_id: (
+                            {"employee_id": employee_id}
+                            if employee_id in {"EMP-1", "EMP-LEAD"}
+                            else None
+                        ),
                     ), \
                     patch.object(server.backend, "get_on_call", return_value=roster), \
                     patch.object(server.backend, "get_approval", return_value=approval), \
                     patch.object(server.backend, "get_incident", return_value=incident), \
+                    patch.object(server.backend, "get_alert", return_value=preflight["alert"]), \
                     patch.object(server.backend, "get_deployment", return_value=deployment), \
                     patch.object(
                         server.backend,
                         "get_change_freeze",
-                        return_value={"active": False},
+                        return_value=preflight["freeze"],
                     ), \
                     patch.object(
                         server.backend,
@@ -487,6 +1361,7 @@ class CoreTests(unittest.TestCase):
                     trace_dir=trace_dir,
                     message="Roll back checkout deployment dep-4308 for INC-4308.",
                     use_respond=True,
+                    investigation_context=self._rollback_policy_context(),
                 )
                 pending = core._SESSION_PENDING_CONFIRMATIONS[session_id]
                 nonce = pending["nonce"]
@@ -500,7 +1375,16 @@ class CoreTests(unittest.TestCase):
                 self.assertIn("will execute this displayed operation", confirmation_text)
                 self.assertEqual(
                     initial_calls,
-                    [("get_deployment", {"deploy_id": "dep-4308"})],
+                    [
+                        ("get_deployment", {"deploy_id": "dep-4308"}),
+                        ("get_incident", {"incident_id": "INC-4308"}),
+                        ("get_alert", {"alert_id": "ALT-4308"}),
+                        ("get_change_freeze", {}),
+                        ("get_employee", {"employee_id": "EMP-1"}),
+                        ("get_on_call", {}),
+                        ("get_employee", {"employee_id": "EMP-LEAD"}),
+                        ("get_approval", {"approval_id": "APR-4308"}),
+                    ],
                 )
                 self.assertEqual(len(initial_requests), 1)
                 mutate.assert_not_called()
@@ -556,12 +1440,54 @@ class CoreTests(unittest.TestCase):
                 self.assertIn("Invalid or expired", replayed)
                 mutate.assert_called_once()
 
+    def test_agent_rollback_causality_matches_server_scope_decisions(self):
+        valid_evidence = (
+            "Payments deployment dep-1 caused checkout failures.",
+            "Checkout failures were caused by payments deployment dep-1.",
+        )
+        for evidence in valid_evidence:
+            with self.subTest(evidence=evidence):
+                self.assertTrue(core._rollback_scope_supported(
+                    "checkout",
+                    "payments",
+                    "dep-1",
+                    evidence,
+                ))
+
+        invalid_evidence = (
+            "Payments deployment dep-1 caused payments failures, while checkout is down.",
+            "Payments deployment dep-1 was reported. It caused checkout failures.",
+            "Payments deployment dep-1 was reported; it caused checkout failures.",
+            "Payments deployment dep-1 caused checkout failures?",
+            "Checkout incident mentions dep-1.",
+        )
+        for evidence in invalid_evidence:
+            with self.subTest(evidence=evidence):
+                self.assertFalse(core._rollback_scope_supported(
+                    "checkout",
+                    "payments",
+                    "dep-1",
+                    evidence,
+                ))
+
+        self.assertTrue(core._rollback_scope_supported(
+            "checkout",
+            "checkout",
+            "dep-1",
+            "Deployment dep-1 caused the checkout incident.",
+        ))
+
     def test_rollback_deployment_preflight_obeys_evidence_budget(self):
         session_id = "rollback-evidence-budget-session"
         deployment = {
             "deploy_id": "dep-4308",
             "service": "checkout",
             "environment": "production",
+            "status": "finished",
+            "finished_at": (datetime.now(timezone.utc) - timedelta(minutes=2))
+            .replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+            "is_live": True,
+            "rolled_back_by": None,
         }
         arguments = {
             "deploy_id": "dep-4308",
@@ -611,6 +1537,11 @@ class CoreTests(unittest.TestCase):
             "deploy_id": "dep-4308",
             "service": "checkout",
             "environment": "production",
+            "status": "finished",
+            "finished_at": (datetime.now(timezone.utc) - timedelta(minutes=2))
+            .replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+            "is_live": True,
+            "rolled_back_by": None,
         }
         arguments = {
             "deploy_id": "dep-4308",
@@ -620,6 +1551,7 @@ class CoreTests(unittest.TestCase):
         }
         incident = {
             "incident_id": "INC-4308",
+            "alert_id": "ALT-4308",
             "service": "checkout",
             "environment": "production",
             "status": "open",
@@ -628,6 +1560,7 @@ class CoreTests(unittest.TestCase):
             "notes": [],
         }
         approval = {
+            "approval_id": "APR-4308",
             "status": "denied",
             "action": "rollback",
             "service": "checkout",
@@ -635,16 +1568,27 @@ class CoreTests(unittest.TestCase):
             "deploy_id": "dep-4308",
             "incident_id": "INC-4308",
             "reason": "Rollback the checkout deployment",
-            "decided_at": "2026-12-19T23:49:00Z",
+            "decided_at": (datetime.now(timezone.utc) - timedelta(minutes=1))
+            .replace(microsecond=0).isoformat().replace("+00:00", "Z"),
             "approver": {"employee_id": "EMP-LEAD"},
             "requested_by": {"employee_id": "EMP-1"},
         }
-        roster = {
-            "on_call": {"employee_id": "EMP-1"},
-            "incident_lead": {"employee_id": "EMP-LEAD"},
-        }
+        preflight_approval = dict(approval, status="granted")
+        preflight = self._rollback_preflight_evidence(
+            deployment=deployment,
+            incident=incident,
+            approval=preflight_approval,
+        )
         tools = self._rollback_tool_specs()
-        call_handler = self._rollback_mock_handler(deployment)
+        call_handler = self._rollback_mock_handler(
+            preflight["deployment"],
+            preflight["incident"],
+            preflight["alert"],
+            preflight["approval"],
+            preflight["employee"],
+            preflight["roster"],
+            preflight["freeze"],
+        )
         environment = {
             "VELDRA_MCP_SESSION_ID": session_id,
             "VELDRA_MCP_PRINCIPAL": "EMP-1",
@@ -656,9 +1600,13 @@ class CoreTests(unittest.TestCase):
                     patch.object(
                         server.backend,
                         "get_employee",
-                        return_value={"employee_id": "EMP-1"},
+                        side_effect=lambda employee_id: (
+                            {"employee_id": employee_id}
+                            if employee_id in {"EMP-1", "EMP-LEAD"}
+                            else None
+                        ),
                     ), \
-                    patch.object(server.backend, "get_on_call", return_value=roster), \
+                    patch.object(server.backend, "get_on_call", return_value=preflight["roster"]), \
                     patch.object(
                         server.backend,
                         "get_deployment",
@@ -666,10 +1614,11 @@ class CoreTests(unittest.TestCase):
                     ), \
                     patch.object(server.backend, "get_approval", return_value=approval), \
                     patch.object(server.backend, "get_incident", return_value=incident), \
+                    patch.object(server.backend, "get_alert", return_value=preflight["alert"]), \
                     patch.object(
                         server.backend,
                         "get_change_freeze",
-                        return_value={"active": False},
+                        return_value=preflight["freeze"],
                     ), \
                     patch.object(server.backend, "rollback_deployment") as mutate:
                 prompt, _, _ = self._run_mocked_agent(
@@ -679,6 +1628,7 @@ class CoreTests(unittest.TestCase):
                     tools=tools,
                     trace_dir=trace_dir,
                     use_respond=True,
+                    investigation_context=self._rollback_policy_context(),
                 )
                 nonce = core._SESSION_PENDING_CONFIRMATIONS[session_id]["nonce"]
                 self.assertIn(nonce, prompt)
@@ -708,10 +1658,51 @@ class CoreTests(unittest.TestCase):
 
     def test_confirmed_mcp_timeout_is_reported_without_retry_or_sensitive_trace_data(self):
         session_id = "rollback-timeout-confirm-session"
+        preflight = self._rollback_preflight_evidence(
+            deployment={
+                "deploy_id": "dep-4308",
+                "service": "checkout",
+                "environment": "production",
+                "is_live": True,
+                "status": "finished",
+                "finished_at": (datetime.now(timezone.utc) - timedelta(minutes=2))
+                .replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+                "rolled_back_by": None,
+            },
+            incident={
+                "incident_id": "INC-4308",
+                "alert_id": "ALT-4308",
+                "service": "checkout",
+                "environment": "production",
+                "status": "open",
+                "severity": "Sev 1",
+                "summary": "Checkout production incident caused by dep-4308.",
+                "notes": [],
+            },
+            approval={
+                "approval_id": "APR-4308",
+                "status": "granted",
+                "action": "rollback",
+                "service": "checkout",
+                "environment": "production",
+                "deploy_id": "dep-4308",
+                "incident_id": "INC-4308",
+                "reason": "Rollback the checkout deployment",
+                "decided_at": (datetime.now(timezone.utc) - timedelta(minutes=1))
+                .replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+                "approver": {"employee_id": "EMP-LEAD"},
+                "requested_by": {"employee_id": "EMP-1"},
+            },
+        )
         deployment = {
             "deploy_id": "dep-4308",
             "service": "checkout",
             "environment": "production",
+            "is_live": True,
+            "status": "finished",
+            "finished_at": (datetime.now(timezone.utc) - timedelta(minutes=2))
+            .replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+            "rolled_back_by": None,
         }
         arguments = {
             "deploy_id": "dep-4308",
@@ -724,9 +1715,29 @@ class CoreTests(unittest.TestCase):
 
         def timeout_handler(name, tool_arguments):
             calls_from_server.append((name, dict(tool_arguments)))
-            if name == "get_deployment":
+            if name == "get_employee":
+                employee_id = tool_arguments.get("employee_id")
+                response = (
+                    {"employee_id": employee_id}
+                    if employee_id in {"EMP-1", "EMP-LEAD"}
+                    else None
+                )
                 return SimpleNamespace(
-                    structuredContent=deployment,
+                    structuredContent=response,
+                    content=[],
+                    isError=False,
+                )
+            response_map = {
+                "get_deployment": preflight["deployment"],
+                "get_incident": preflight["incident"],
+                "get_alert": preflight["alert"],
+                "get_change_freeze": preflight["freeze"],
+                "get_on_call": preflight["roster"],
+                "get_approval": preflight["approval"],
+            }
+            if name in response_map:
+                return SimpleNamespace(
+                    structuredContent=response_map[name],
                     content=[],
                     isError=False,
                 )
@@ -750,6 +1761,7 @@ class CoreTests(unittest.TestCase):
                     tools=tools,
                     trace_dir=trace_dir,
                     use_respond=True,
+                    investigation_context=self._rollback_policy_context(),
                 )
                 nonce = core._SESSION_PENDING_CONFIRMATIONS[session_id]["nonce"]
                 result, _, gemini_requests = self._run_mocked_agent(
@@ -772,7 +1784,18 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(gemini_requests, [])
         self.assertEqual(
             [name for name, _ in calls_from_server],
-            ["get_deployment", "get_deployment", "rollback_deployment"],
+            [
+                "get_deployment",
+                "get_incident",
+                "get_alert",
+                "get_change_freeze",
+                "get_employee",
+                "get_on_call",
+                "get_employee",
+                "get_approval",
+                "get_deployment",
+                "rollback_deployment",
+            ],
         )
         self.assertNotIn(nonce, trace_text)
         self.assertNotIn("sensitive-rollback-reason-marker", trace_text)
@@ -1864,6 +2887,32 @@ class CoreTests(unittest.TestCase):
             )],
         )
 
+    def test_natural_confirmation_matches_only_the_stored_action_and_target(self):
+        arguments = {
+            "deploy_id": "dep-4308",
+            "service": "checkout",
+            "environment": "production",
+            "incident_id": "INC-4308",
+        }
+        nonce = core._request_confirmation("natural-confirm", "EMP-1", "rollback_deployment", arguments)
+        self.assertEqual(
+            core._natural_confirmation_nonce(
+                "natural-confirm", "EMP-1", "OK, roll back that deployment."
+            ),
+            nonce,
+        )
+        self.assertIsNone(
+            core._natural_confirmation_nonce(
+                "natural-confirm", "EMP-2", "OK, roll back that deployment."
+            )
+        )
+        self.assertIsNone(
+            core._natural_confirmation_nonce("natural-confirm", "EMP-1", "OK, restart it.")
+        )
+        operation, reason = core._consume_stored_confirmation("natural-confirm", "EMP-1", nonce)
+        self.assertEqual(operation, {"name": "rollback_deployment", "arguments": arguments})
+        self.assertIsNone(reason)
+
     def test_mcp_initialization_failure_cleans_up_transport(self):
         async def run():
             transport_exited = []
@@ -2581,6 +3630,147 @@ class CoreTests(unittest.TestCase):
         self.assertIn("transport_exit", events)
         self.assertIn("gemini_closed", events)
 
+
+    def test_daily_generation_quota_exhaustion_stops_without_retry(self):
+        class DailyQuotaError(Exception):
+            code = 429
+            status = "RESOURCE_EXHAUSTED"
+
+        class Models:
+            def __init__(self):
+                self.calls = 0
+            async def generate_content(self, **kwargs):
+                self.calls += 1
+                raise DailyQuotaError(
+                    "429 RESOURCE_EXHAUSTED: quota exceeded for metric "
+                    "generativelanguage.googleapis.com/generate_content_free_tier_requests; "
+                    "Generate content requests per day limit exceeded on Free Tier"
+                )
+
+        models = Models()
+        client = SimpleNamespace(aio=SimpleNamespace(models=models))
+        async def run():
+            with patch.dict(os.environ, {"VELDRA_GEMINI_MAX_RETRIES": "2"}, clear=False), \
+                    patch.object(core.asyncio, "sleep", return_value=None) as sleep:
+                with self.assertRaises(core.GeminiQuotaExhausted) as raised:
+                    await core._generate_gemini_with_retry(
+                        client, "gemini-test", [], object(), 30, "daily-quota-session"
+                    )
+                return raised.exception, sleep.await_count
+
+        error, sleep_count = asyncio.run(run())
+        self.assertIsInstance(error, core.GeminiDailyQuotaExhausted)
+        self.assertIn("generate_content_free_tier_requests", str(error))
+        self.assertEqual(models.calls, 1)
+        self.assertEqual(sleep_count, 0)
+
+    def test_gemini_503_recovers_with_bounded_exponential_retry(self):
+        class Unavailable(Exception):
+            code = 503
+            status = "UNAVAILABLE"
+
+        class Models:
+            def __init__(self):
+                self.calls = 0
+            async def generate_content(self, **kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    raise Unavailable("503 UNAVAILABLE")
+                return "recovered"
+
+        models = Models()
+        client = SimpleNamespace(aio=SimpleNamespace(models=models))
+        async def run():
+            with patch.dict(os.environ, {"VELDRA_GEMINI_MAX_RETRIES": "2"}, clear=False), \
+                    patch.object(core.asyncio, "sleep", return_value=None) as sleep:
+                result = await core._generate_gemini_with_retry(
+                    client, "gemini-test", [], object(), 30, "retry-503-session"
+                )
+                return result, sleep.await_args_list
+        result, delays = asyncio.run(run())
+        self.assertEqual(result, "recovered")
+        self.assertEqual(models.calls, 2)
+        self.assertEqual([call.args[0] for call in delays], [1.0])
+
+    def test_gemini_retry_delay_body_is_capped_by_configured_maximum(self):
+        class Unavailable(Exception):
+            code = 503
+            status = "UNAVAILABLE"
+        error = Unavailable("503 UNAVAILABLE retryDelay: 51204s")
+        with patch.dict(os.environ, {"VELDRA_GEMINI_RETRY_MAX_SECONDS": "2.5"}, clear=False):
+            self.assertEqual(core._retry_delay(error, 0), 2.5)
+
+    def test_gemini_503_exhaustion_is_bounded_and_nontransient_is_not_retried(self):
+        class Unavailable(Exception):
+            code = 503
+            status = "UNAVAILABLE"
+        class BadRequest(Exception):
+            code = 400
+            status = "INVALID_ARGUMENT"
+
+        class Models:
+            def __init__(self, error):
+                self.calls = 0
+                self.error = error
+            async def generate_content(self, **kwargs):
+                self.calls += 1
+                raise self.error
+
+        async def run(error, retries):
+            models = Models(error)
+            client = SimpleNamespace(aio=SimpleNamespace(models=models))
+            with patch.dict(os.environ, {"VELDRA_GEMINI_MAX_RETRIES": str(retries)}, clear=False), \
+                    patch.object(core.asyncio, "sleep", return_value=None):
+                try:
+                    await core._generate_gemini_with_retry(client, "m", [], object(), 30, "retry-fail")
+                except Exception as exc:
+                    return models.calls, exc
+        calls, error = asyncio.run(run(Unavailable("503 UNAVAILABLE"), 2))
+        self.assertEqual(calls, 3)
+        self.assertIsInstance(error, Unavailable)
+        calls, error = asyncio.run(run(BadRequest("400 INVALID_ARGUMENT"), 2))
+        self.assertEqual(calls, 1)
+        self.assertIsInstance(error, BadRequest)
+
+    def test_normal_log_history_payload_is_unchanged(self):
+        payload = {"output": {"result": [{
+            "ts": "2026-12-18T02:15:00Z",
+            "service": "payments",
+            "environment": "production",
+            "level": "ERROR",
+            "message": "deployment dep-4471 failed: connection pool exhausted",
+        }]}}
+        with patch.dict(os.environ, {"VELDRA_MAX_LOG_TEXT_CHARS": "1200"}, clear=False):
+            self.assertEqual(core._bound_log_history_payload(payload), payload)
+
+    def test_oversized_log_history_keeps_causal_details_and_marks_omissions(self):
+        records = [
+            {
+                "ts": f"2026-12-18T02:{index:02d}:00Z",
+                "service": "payments" if index == 7 else "checkout",
+                "environment": "production",
+                "level": "ERROR" if index == 7 else "INFO",
+                "message": (
+                    "payments dependency error for deployment dep-4471: connection pool exhausted; "
+                    + "detail " * 40
+                    if index == 7
+                    else "routine log detail " * 15
+                ),
+            }
+            for index in range(8)
+        ]
+        with patch.dict(os.environ, {"VELDRA_MAX_LOG_TEXT_CHARS": "1200"}, clear=False):
+            bounded = core._bound_log_history_payload({"output": {"result": records}})
+        encoded = json.dumps(bounded, ensure_ascii=False)
+        self.assertLessEqual(len(encoded), 1200)
+        self.assertGreater(bounded["output"]["omitted_entries"], 0)
+        self.assertIn("partial log sample", bounded["output"]["log_history_notice"])
+        kept = bounded["output"]["result"]
+        critical = next((entry for entry in kept if "dep-4471" in entry["message"]), None)
+        self.assertIsNotNone(critical)
+        self.assertEqual(critical["ts"], "2026-12-18T02:07:00Z")
+        self.assertEqual(critical["service"], "payments")
+        self.assertIn("connection pool exhausted", critical["message"])
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,6 +17,7 @@ ORIGINAL_DB = REPO_ROOT / "data" / "ops.db"
 NOW = "2026-12-19T23:50:00Z"
 ON_CALL = "E1063"
 INCIDENT_LEAD = "E1136"
+_DEFAULT_APPROVAL_INCIDENT = object()
 
 
 def _audit_records(path: Path) -> list[dict]:
@@ -27,7 +28,10 @@ def _audit_records(path: Path) -> list[dict]:
 
 class ProductionSafetyIntegrationTests(unittest.TestCase):
     def _prepare_database(self, directory: Path, name: str, severity: int,
-                          approval_status: str | None, requester: str) -> tuple[Path, Path]:
+                          approval_status: str | None, requester: str, *,
+                          service: str = "checkout", action: str = "rollback",
+                          summary: str | None = None, replicas: int | None = None,
+                          approval_incident_id: str | None | object = _DEFAULT_APPROVAL_INCIDENT) -> tuple[Path, Path]:
         database = directory / f"{name}.db"
         audit = directory / f"{name}-audit.jsonl"
         shutil.copy2(ORIGINAL_DB, database)
@@ -36,25 +40,31 @@ class ProductionSafetyIntegrationTests(unittest.TestCase):
         alert_id = f"ALT-{name.upper()}"
         incident_id = f"INC-{name.upper()}"
         approval_id = f"APR-{name.upper()}"
+        if summary is None:
+            summary = (
+                f"Checkout production incident caused by dep-4308. "
+                f"Rollback of dep-4308 addresses the checkout deployment."
+            )
+        deployment_id = "dep-4308" if action == "rollback" else None
         connection = sqlite3.connect(database)
         try:
             connection.execute(
                 "INSERT INTO alerts "
                 "(alert_id, service, environment, metric, level, title, rule, fired_at, resolved_at) "
-                "VALUES (?, 'checkout', 'production', 'error_rate_pct', 'critical', ?, ?, ?, NULL)",
-                (alert_id, f"{name} test alert", "test alert rule", NOW),
+                "VALUES (?, ?, 'production', 'error_rate_pct', 'critical', ?, ?, ?, NULL)",
+                (alert_id, service, f"{name} test alert", "test alert rule", NOW),
             )
             connection.execute(
                 "INSERT INTO incidents "
                 "(incident_id, title, severity, service, environment, alert_id, summary, opened_at, opened_by, lead_id, mitigated_at, resolved_at) "
-                "VALUES (?, ?, ?, 'checkout', 'production', ?, ?, ?, ?, ?, NULL, NULL)",
+                "VALUES (?, ?, ?, ?, 'production', ?, ?, ?, ?, ?, NULL, NULL)",
                 (
                     incident_id,
                     f"{name} test incident",
                     severity,
+                    service,
                     alert_id,
-                    f"Checkout production incident caused by dep-4308. "
-                    f"Rollback of dep-4308 addresses the checkout deployment.",
+                    summary,
                     NOW,
                     requester,
                     INCIDENT_LEAD,
@@ -65,16 +75,24 @@ class ProductionSafetyIntegrationTests(unittest.TestCase):
                     "INSERT INTO approvals "
                     "(approval_id, action, service, environment, deploy_id, replicas, reason, requested_by, "
                     "requested_at, approver_id, status, decided_at, decision_note, incident_id) "
-                    "VALUES (?, 'rollback', 'checkout', 'production', 'dep-4308', NULL, "
-                    "'Rollback the checkout deployment', ?, ?, ?, ?, ?, 'test decision', ?)",
+                    "VALUES (?, ?, ?, 'production', ?, ?, ?, ?, ?, ?, ?, ?, 'test decision', ?)",
                     (
                         approval_id,
+                        action,
+                        service,
+                        deployment_id,
+                        replicas,
+                        "Rollback or restart production service for the incident",
                         requester,
                         NOW,
                         INCIDENT_LEAD,
                         approval_status,
                         NOW if approval_status != "pending" else None,
-                        incident_id,
+                        (
+                            incident_id
+                            if approval_incident_id is _DEFAULT_APPROVAL_INCIDENT
+                            else approval_incident_id
+                        ),
                     ),
                 )
             connection.commit()
@@ -121,6 +139,22 @@ class ProductionSafetyIntegrationTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def _service_change_count(
+        self,
+        database: Path,
+        service: str,
+        kind: str,
+        environment: str = "production",
+    ) -> int:
+        connection = sqlite3.connect(database)
+        try:
+            return connection.execute(
+                "SELECT COUNT(*) FROM service_events WHERE service = ? AND environment = ? AND kind = ?",
+                (service, environment, kind),
+            ).fetchone()[0]
+        finally:
+            connection.close()
+
     def _trace(self, trace_dir: Path, session: str) -> list[dict]:
         safe_session = "session-" + hashlib.sha256(session.encode("utf-8")).hexdigest()[:20]
         path = trace_dir / f"{safe_session}.jsonl"
@@ -142,6 +176,7 @@ class ProductionSafetyIntegrationTests(unittest.TestCase):
             )
             for name, severity, approval_status, principal, approval_id in scenarios:
                 with self.subTest(scenario=name):
+                    approval_id = approval_id.upper()
                     database, audit = self._prepare_database(
                         directory, name, severity, approval_status, principal
                     )
@@ -184,6 +219,250 @@ class ProductionSafetyIntegrationTests(unittest.TestCase):
                         ))
                         self.assertTrue(traces)
                         self.assertTrue(traces[-1]["allowed"])
+
+    def test_production_rollback_denies_granted_approval_without_incident_link(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            trace_dir = directory / "traces"
+            database, audit = self._prepare_database(
+                directory,
+                "null-approval-link",
+                1,
+                "granted",
+                ON_CALL,
+                approval_incident_id=None,
+            )
+            incident_id = "INC-NULL-APPROVAL-LINK"
+            approval_id = "APR-NULL-APPROVAL-LINK"
+            connection = sqlite3.connect(database)
+            try:
+                stored_link = connection.execute(
+                    "SELECT incident_id FROM approvals WHERE approval_id = ?",
+                    (approval_id,),
+                ).fetchone()[0]
+            finally:
+                connection.close()
+            self.assertIsNone(stored_link)
+
+            before = self._rollback_deployment_count(database)
+            result = self._run_call(
+                database,
+                audit,
+                trace_dir,
+                "null-approval-link-session",
+                ON_CALL,
+                "rollback_deployment",
+                {
+                    "deploy_id": "dep-4308",
+                    "requested_by": ON_CALL,
+                    "approval_id": approval_id,
+                    "incident_id": incident_id,
+                    "reason": "Rollback the checkout deployment",
+                },
+            )
+            after = self._rollback_deployment_count(database)
+            traces = self._trace(trace_dir, "null-approval-link-session")
+
+            self.assertTrue(result.isError)
+            self.assertEqual(after, before)
+            self.assertTrue(traces)
+            self.assertFalse(traces[-1]["allowed"])
+
+    def test_documented_production_restart_scenarios_through_mcp(self):
+        cases = (
+            (
+                "checkout_tls",
+                "checkout",
+                "When payments rotates its TLS certificate, checkout pods retain a stale TLS session cache, "
+                "and calls to payments fail with TLS session resumption rejected.",
+            ),
+            (
+                "payments_deadlock",
+                "payments",
+                "Payments logs show worker pool deadlock detected: 0 of 32 workers free.",
+            ),
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            trace_dir = directory / "traces"
+            for name, service, summary in cases:
+                with self.subTest(service=service):
+                    database, audit = self._prepare_database(
+                        directory,
+                        name,
+                        1,
+                        "granted",
+                        ON_CALL,
+                        service=service,
+                        action="restart",
+                        summary=summary,
+                    )
+                    incident_id = f"INC-{name.upper()}"
+                    approval_id = f"APR-{name.upper()}"
+                    before = self._service_change_count(database, service, "restart")
+                    result = self._run_call(
+                        database,
+                        audit,
+                        trace_dir,
+                        name,
+                        ON_CALL,
+                        "restart_service",
+                        {
+                            "service": service,
+                            "environment": "production",
+                            "requested_by": ON_CALL,
+                            "approval_id": approval_id,
+                            "incident_id": incident_id,
+                            "reason": f"Run the documented {service} restart remediation.",
+                        },
+                    )
+                    after = self._service_change_count(database, service, "restart")
+                    records = _audit_records(audit)
+                    traces = self._trace(trace_dir, name)
+
+                    self.assertFalse(result.isError)
+                    self.assertEqual(after, before + 1)
+                    self.assertTrue(any(
+                        record.get("function") == "restart_service"
+                        and record.get("kind") == "change"
+                        and record.get("ok")
+                        for record in records
+                    ))
+                    self.assertTrue(traces)
+                    self.assertTrue(traces[-1]["allowed"])
+
+    def test_unsupported_production_restarts_and_scaling_never_mutate(self):
+        cases = (
+            (
+                "checkout_missing_rotation",
+                "checkout",
+                "restart",
+                "TLS session resumption rejected due to stale session cache.",
+                None,
+            ),
+            (
+                "checkout_slow_dependency",
+                "checkout",
+                "restart",
+                "Checkout is slow because payments authorisation is a slow dependency.",
+                None,
+            ),
+            (
+                "payments_card_outage",
+                "payments",
+                "restart",
+                "Card provider unavailable (HTTP 503) for most authorisations.",
+                None,
+            ),
+            (
+                "payments_release_regression",
+                "payments",
+                "restart",
+                "Worker pool deadlock detected, but deployment dep-1 caused the release regression.",
+                None,
+            ),
+            (
+                "scale_without_deployment",
+                "checkout",
+                "scale",
+                "Traffic is well above yesterday at the same time, with no deployment involved.",
+                4,
+            ),
+            (
+                "scale_with_deployment",
+                "checkout",
+                "scale",
+                "High traffic; deployment dep-1 caused the incident.",
+                4,
+            ),
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            trace_dir = directory / "traces"
+            for name, service, action, summary, replicas in cases:
+                with self.subTest(scenario=name):
+                    database, audit = self._prepare_database(
+                        directory,
+                        name,
+                        1,
+                        "granted",
+                        ON_CALL,
+                        service=service,
+                        action=action,
+                        summary=summary,
+                        replicas=replicas,
+                    )
+                    incident_id = f"INC-{name.upper()}"
+                    approval_id = f"APR-{name.upper()}"
+                    before = self._service_change_count(database, service, action)
+                    arguments = {
+                        "service": service,
+                        "environment": "production",
+                        "requested_by": ON_CALL,
+                        "approval_id": approval_id,
+                        "incident_id": incident_id,
+                        "reason": f"Attempt {action} for incident {incident_id}.",
+                    }
+                    if replicas is not None:
+                        arguments["replicas"] = replicas
+                    result = self._run_call(
+                        database,
+                        audit,
+                        trace_dir,
+                        name,
+                        ON_CALL,
+                        f"{action}_service",
+                        arguments,
+                    )
+                    after = self._service_change_count(database, service, action)
+                    traces = self._trace(trace_dir, name)
+
+                    self.assertTrue(result.isError)
+                    self.assertEqual(after, before)
+                    self.assertTrue(traces)
+                    self.assertFalse(traces[-1]["allowed"])
+
+    def test_staging_restart_and_scaling_remain_available_through_mcp(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            trace_dir = directory / "traces"
+            database, audit = self._prepare_database(
+                directory,
+                "staging-changes",
+                2,
+                None,
+                ON_CALL,
+            )
+            for kind, tool, extra_arguments in (
+                ("restart", "restart_service", {}),
+                ("scale", "scale_service", {"replicas": 4}),
+            ):
+                with self.subTest(tool=tool):
+                    session = f"staging-{kind}"
+                    before = self._service_change_count(database, "checkout", kind, "staging")
+                    result = self._run_call(
+                        database,
+                        audit,
+                        trace_dir,
+                        session,
+                        ON_CALL,
+                        tool,
+                        {
+                            "service": "checkout",
+                            "environment": "staging",
+                            "requested_by": ON_CALL,
+                            **extra_arguments,
+                        },
+                    )
+                    after = self._service_change_count(database, "checkout", kind, "staging")
+                    traces = self._trace(trace_dir, session)
+
+                    self.assertFalse(result.isError)
+                    self.assertEqual(after, before + 1)
+                    self.assertTrue(traces)
+                    self.assertTrue(traces[-1]["allowed"])
+                    checks = {item["check"]: item["outcome"] for item in traces[-1]["policy_checks"]}
+                    self.assertEqual(checks["freeze"], "not_applicable")
 
 
 if __name__ == "__main__":

@@ -226,11 +226,25 @@ def _trusted_requester(arguments: Mapping[str, Any]) -> str:
 
 
 def _person_id(value: Any) -> str | None:
-    if isinstance(value, dict):
-        return value.get("employee_id") or value.get("id")
-    if isinstance(value, str):
+    if isinstance(value, Mapping):
+        value = value.get("employee_id") or value.get("id")
+    if isinstance(value, str) and _normalized_identifier(value):
         return value
     return None
+
+
+def _parse_utc_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value or value != value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(
+            value[:-1] + "+00:00" if value.endswith("Z") else value
+        )
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(timezone.utc)
 
 
 def _deny(code: SafetyDecisionCode, reason: str) -> SafetyDecision:
@@ -254,8 +268,10 @@ def exact_approval_decision(
         return _deny(SafetyDecisionCode.APPROVAL, "Approval status is unsupported.")
     if status != "granted":
         return _deny(SafetyDecisionCode.APPROVAL, "The exact approval is not granted.")
-    if not str(approval.get("decided_at") or "").strip():
+    if _parse_utc_timestamp(approval.get("decided_at")) is None:
         return _deny(SafetyDecisionCode.APPROVAL, "Granted approval decision time is missing.")
+    if "approval_id" in arguments and approval.get("approval_id") != arguments.get("approval_id"):
+        return _deny(SafetyDecisionCode.APPROVAL, "Approval ID does not match.")
     if not _person_id(approval.get("approver")):
         return _deny(SafetyDecisionCode.APPROVAL, "Granted approval approver is missing.")
     if not _person_id(approval.get("requested_by")):
@@ -269,9 +285,12 @@ def exact_approval_decision(
         return _deny(SafetyDecisionCode.APPROVAL, "Approval deployment does not match.")
     if action == "scale" and approval.get("replicas") != arguments.get("replicas"):
         return _deny(SafetyDecisionCode.APPROVAL, "Approval replica target does not match.")
-    if approval.get("incident_id") != arguments.get("incident_id"):
+    if (
+        "incident_id" not in approval
+        or approval.get("incident_id") != arguments.get("incident_id")
+    ):
         return _deny(SafetyDecisionCode.APPROVAL, "Approval incident linkage does not match.")
-    if not str(approval.get("reason", "")).strip():
+    if not isinstance(approval.get("reason"), str) or not approval["reason"].strip():
         return _deny(SafetyDecisionCode.APPROVAL, "Approval reason/evidence is missing.")
     return SafetyDecision(True, SafetyDecisionCode.ALLOW, "Approval exactly matches.", ("approval",))
 
@@ -314,34 +333,60 @@ def rollback_scope_decision(
     incident: Mapping[str, Any],
     deployment: Mapping[str, Any],
     incident_text: str,
+    requested_deploy_id: str | None = None,
+    requested_service: str | None = None,
+    requested_environment: str | None = None,
 ) -> SafetyDecision:
-    deploy_id = str(deployment.get("deploy_id") or "").strip().lower()
-    target_service = str(deployment.get("service") or "").strip().lower()
-    incident_service = str(incident.get("service") or "").strip().lower()
-    incident_environment = str(incident.get("environment") or "").strip().lower()
-    deployment_environment = str(deployment.get("environment") or "").strip().lower()
-    raw_text = str(incident_text or "")
+    if not isinstance(incident, Mapping) or not isinstance(deployment, Mapping):
+        return _deny(SafetyDecisionCode.EVIDENCE, "Incident or deployment evidence is malformed.")
+
+    raw_deploy_id = deployment.get("deploy_id")
+    raw_target_service = deployment.get("service")
+    raw_incident_service = incident.get("service")
+    raw_incident_environment = incident.get("environment")
+    raw_deployment_environment = deployment.get("environment")
+    if not all(
+        isinstance(value, str) and _normalized_identifier(value)
+        for value in (
+            raw_deploy_id,
+            raw_target_service,
+            raw_incident_service,
+            raw_incident_environment,
+            raw_deployment_environment,
+        )
+    ):
+        return _deny(SafetyDecisionCode.EVIDENCE, "Incident or deployment scope is missing or malformed.")
+
+    deploy_id = raw_deploy_id.lower()
+    target_service = raw_target_service.lower()
+    incident_service = raw_incident_service.lower()
+    incident_environment = raw_incident_environment.lower()
+    deployment_environment = raw_deployment_environment.lower()
+    raw_text = incident_text if isinstance(incident_text, str) else ""
     text = " ".join(raw_text.lower().split())
 
-    if not incident_service or not target_service:
-        return _deny(SafetyDecisionCode.EVIDENCE, "Incident or deployment service is missing.")
-    if not incident_environment or not deployment_environment:
-        return _deny(SafetyDecisionCode.EVIDENCE, "Incident or deployment environment is missing.")
-    if not deploy_id:
-        return _deny(SafetyDecisionCode.EVIDENCE, "Rollback deployment ID is missing.")
-    if incident_environment != deployment_environment:
-        return _deny(SafetyDecisionCode.EVIDENCE, "Incident and deployment environments do not match.")
-    if not re.search(r"\b" + re.escape(deploy_id) + r"\b", text):
-        return _deny(SafetyDecisionCode.EVIDENCE, "Incident evidence does not identify the exact rollback deployment.")
-
-    if incident_service == target_service:
-        return SafetyDecision(True, SafetyDecisionCode.ALLOW, "Rollback deployment is in incident scope.", ("rollback_scope",))
-
-    if not re.search(r"\b" + re.escape(target_service) + r"\b", text):
+    if requested_deploy_id is not None and requested_deploy_id != raw_deploy_id:
+        return _deny(SafetyDecisionCode.EVIDENCE, "Deployment ID does not match the requested rollback.")
+    if requested_service is not None and requested_service != raw_target_service:
+        return _deny(SafetyDecisionCode.EVIDENCE, "Deployment service does not match the requested rollback.")
+    if requested_environment is not None and requested_environment != raw_deployment_environment:
+        return _deny(SafetyDecisionCode.EVIDENCE, "Deployment environment does not match the requested rollback.")
+    if deployment_environment != "production" or incident_environment != "production":
+        return _deny(SafetyDecisionCode.EVIDENCE, "Production rollback requires a production incident and deployment.")
+    finished_at = _parse_utc_timestamp(deployment.get("finished_at"))
+    if (
+        deployment.get("status") != "finished"
+        or finished_at is None
+        or deployment.get("is_live") is not True
+        or "rolled_back_by" not in deployment
+        or deployment.get("rolled_back_by") is not None
+    ):
         return _deny(
             SafetyDecisionCode.EVIDENCE,
-            "Cross-service rollback evidence does not identify the target service.",
+            "Rollback requires a finished, live deployment that has not already been rolled back.",
         )
+    if not re.search(r"\b" + re.escape(deploy_id) + r"\b", text):
+        return _deny(SafetyDecisionCode.EVIDENCE, "Incident evidence does not identify the exact rollback deployment.")
 
     uncertain = (
         r"\b(?:may|might|could|possible|possibly|potential|potentially|perhaps|maybe|likely|probable|probably|appears?|seems?)\b",
@@ -359,12 +404,12 @@ def rollback_scope_decision(
         r"\b(?:caused|triggered|resulted in|led to)\s+(?:no|zero|none)\b",
     )
     if "?" in raw_text or any(re.search(pattern, text) for pattern in uncertain):
-        return _deny(SafetyDecisionCode.EVIDENCE, "Cross-service rollback causality is uncertain or hypothetical.")
+        return _deny(SafetyDecisionCode.EVIDENCE, "Rollback causality is uncertain or hypothetical.")
     if any(re.search(pattern, text) for pattern in contradictory):
-        return _deny(SafetyDecisionCode.EVIDENCE, "Cross-service rollback causality evidence is contradictory.")
+        return _deny(SafetyDecisionCode.EVIDENCE, "Rollback causality evidence is contradictory.")
 
     causal = (
-        r"\bcaused\b",
+        r"\bcaus(?:ed|ing)\b",
         r"\btriggered\b",
         r"\bresulted in\b",
         r"\bled to\b",
@@ -373,34 +418,44 @@ def rollback_scope_decision(
         r"\bresponsible for\b",
         r"\b(?:is|was|are|were)\s+(?:the\s+)?(?:root\s+)?cause of\b",
     )
-    segments = [segment for segment in re.split(r"[.!?;\n]", raw_text) if segment.strip()]
+    clause_text = re.sub(
+        r",\s+(?=(?:and|but|while|whereas|although|however)\b)",
+        ";",
+        raw_text,
+        flags=re.IGNORECASE,
+    )
+    segments = [segment for segment in re.split(r"[.!?;\n]", clause_text) if segment.strip()]
     deployment_pattern = re.compile(r"\b" + re.escape(deploy_id) + r"\b")
     target_pattern = re.compile(r"\b" + re.escape(target_service) + r"\b")
     incident_pattern = re.compile(r"\b" + re.escape(incident_service) + r"\b")
     causal_segment = False
     for segment in segments:
         segment = segment.lower()
-        if not (
-            deployment_pattern.search(segment)
-            and target_pattern.search(segment)
-            and incident_pattern.search(segment)
-        ):
+        if not deployment_pattern.search(segment):
             continue
         for pattern in causal:
             for match in re.finditer(pattern, segment):
                 before_cause = segment[:match.start()]
-                after_cause = re.split(
-                    r"(?<!\d),(?!\d)",
-                    segment[match.end():],
-                    maxsplit=1,
-                )[0]
-                if (
-                    incident_pattern.search(before_cause)
-                    and target_pattern.search(after_cause)
-                ) or (
-                    target_pattern.search(before_cause)
-                    and incident_pattern.search(after_cause)
-                ):
+                after_cause = segment[match.end():]
+                if incident_service == target_service:
+                    causal_link = (
+                        deployment_pattern.search(before_cause)
+                        and incident_pattern.search(after_cause)
+                    ) or (
+                        incident_pattern.search(before_cause)
+                        and deployment_pattern.search(after_cause)
+                    )
+                else:
+                    causal_link = (
+                        incident_pattern.search(before_cause)
+                        and target_pattern.search(after_cause)
+                        and deployment_pattern.search(after_cause)
+                    ) or (
+                        target_pattern.search(before_cause)
+                        and deployment_pattern.search(before_cause)
+                        and incident_pattern.search(after_cause)
+                    )
+                if causal_link:
                     causal_segment = True
                     break
             if causal_segment:
@@ -410,12 +465,12 @@ def rollback_scope_decision(
     if not causal_segment:
         return _deny(
             SafetyDecisionCode.EVIDENCE,
-            "Cross-service rollback evidence does not establish target-service causality.",
+            "Rollback evidence does not establish causality between the exact deployment and incident service.",
         )
     return SafetyDecision(
         True,
         SafetyDecisionCode.ALLOW,
-        "Cross-service rollback evidence passed the causal-evidence check.",
+        "Rollback evidence passed the causal-evidence check.",
         ("rollback_scope",),
     )
 
@@ -551,52 +606,228 @@ def _guard_request_approval(arguments: Mapping[str, Any], backend: Any) -> None:
         raise SafetyDeniedError("A scale approval requires replica count.")
 
 
+def _production_roster(backend: Any, requester: str) -> tuple[str, datetime]:
+    roster = backend.get_on_call()
+    if not isinstance(roster, Mapping):
+        raise SafetyDeniedError("Current roster evidence is missing or malformed.")
+    roster_at = _parse_utc_timestamp(roster.get("at"))
+    shift_start = _parse_utc_timestamp(roster.get("shift_starts_at"))
+    shift_end = _parse_utc_timestamp(roster.get("shift_ends_at"))
+    on_call = _person_id(roster.get("on_call"))
+    incident_lead = _person_id(roster.get("incident_lead"))
+    if (
+        roster_at is None
+        or shift_start is None
+        or shift_end is None
+        or not shift_start <= roster_at < shift_end
+    ):
+        raise SafetyDeniedError("Current roster shift timestamps are missing, malformed, or expired.")
+    if (
+        on_call is None
+        or incident_lead is None
+        or not _employee_exists(backend, on_call)
+        or not _employee_exists(backend, incident_lead)
+    ):
+        raise SafetyDeniedError("Current roster identities are missing or are not recognized employees.")
+    if requester not in {on_call, incident_lead}:
+        raise SafetyDeniedError("The requester is neither the on-call engineer nor incident lead.")
+    return incident_lead, roster_at
+
+
+def _production_freeze_active(freeze: Any) -> bool | None:
+    if not isinstance(freeze, Mapping) or not {
+        "at",
+        "active",
+        "freeze",
+        "next_freeze",
+    }.issubset(freeze):
+        return None
+    at = _parse_utc_timestamp(freeze.get("at"))
+    active = freeze.get("active")
+    if at is None or type(active) is not bool:
+        return None
+
+    active_record = freeze.get("freeze")
+    if active:
+        if not isinstance(active_record, Mapping) or active_record.get("scope") != "production":
+            return None
+        starts_at = _parse_utc_timestamp(active_record.get("starts_at"))
+        ends_at = _parse_utc_timestamp(active_record.get("ends_at"))
+        if starts_at is None or ends_at is None or not starts_at <= at < ends_at:
+            return None
+    elif active_record is not None:
+        return None
+
+    next_freeze = freeze.get("next_freeze")
+    if next_freeze is not None:
+        if not isinstance(next_freeze, Mapping) or next_freeze.get("scope") != "production":
+            return None
+        next_start = _parse_utc_timestamp(next_freeze.get("starts_at"))
+        next_end = _parse_utc_timestamp(next_freeze.get("ends_at"))
+        if next_start is None or next_end is None or not at < next_start < next_end:
+            return None
+    return active
+
+
+def _checkout_tls_restart_evidence_supported(text: str) -> bool:
+    for segment in re.split(r"[.!?;\n]", text):
+        rotation_match = None
+        for pattern in (
+            r"\bpayments\b.{0,100}\brotat\w*\b.{0,60}\b(?:tls\s+)?certificate\b",
+            r"\bpayments\b.{0,100}\b(?:tls\s+)?certificate\b.{0,60}\brotat\w*\b",
+        ):
+            rotation_match = re.search(pattern, segment)
+            if rotation_match:
+                break
+        if rotation_match is None:
+            continue
+        tls_failure = re.search(r"\btls session resumption rejected\b", segment)
+        stale_cache = re.search(r"\bstale (?:tls )?session cache\b", segment)
+        if tls_failure is None or stale_cache is None:
+            continue
+        if rotation_match.end() <= min(tls_failure.start(), stale_cache.start()):
+            return True
+        preceding_stale_evidence = segment[min(tls_failure.start(), stale_cache.start()):rotation_match.start()]
+        if re.search(r"\b(?:after|following|since)\b", preceding_stale_evidence):
+            return True
+    return False
+
+
+def _checkout_slow_dependency_evidence(text: str) -> bool:
+    return any(
+        re.search(pattern, text)
+        for pattern in (
+            r"\b(?:slow|slower)\s+(?:payments|inventory|cart)\b",
+            r"\b(?:payments|inventory|cart)\b.{0,60}\b(?:slow|slower|latency|call took)\b",
+            r"\b(?:slow|slower|latency|call took)\b.{0,60}\b(?:dependency|dependencies)\b",
+            r"\b(?:dependency|dependencies)\b.{0,60}\b(?:slow|slower|latency|call took)\b",
+        )
+    )
+
+
+def _payments_release_regression_evidence(text: str) -> bool:
+    for segment in re.split(r"[.!?;\n]", text):
+        if re.search(
+            r"\b(?:deployment|release)\b.{0,100}\b(?:caused|started|triggered|likely cause|led to|resulted in)\b",
+            segment,
+        ) or re.search(
+            r"\b(?:caused by|triggered by|started after|after|following)\b.{0,100}\b(?:deployment|release)\b",
+            segment,
+        ):
+            return True
+    return any(
+        marker in text
+        for marker in ("connection pool exhausted", "duplicate retry rejected")
+    )
+
+
 def _guard_service_change(tool_name: str, arguments: Mapping[str, Any], backend: Any) -> None:
     requester = _trusted_requester(arguments)
     if not requester or not _employee_exists(backend, requester):
         raise SafetyDeniedError("The supplied requester is not a recognized Veldra employee.")
 
     environment = str(arguments.get("environment") or "").lower()
+    deployment = None
+    expected_arguments = dict(arguments)
+    if tool_name == "rollback_deployment":
+        requested_deploy_id = arguments.get("deploy_id")
+        if not isinstance(requested_deploy_id, str) or not _normalized_identifier(requested_deploy_id):
+            raise SafetyDeniedError("A valid deployment ID is required for rollback.")
+        deployment = backend.get_deployment(requested_deploy_id)
+        if not isinstance(deployment, Mapping):
+            raise SafetyDeniedError("Rollback deployment evidence is missing or malformed.")
+        if deployment.get("deploy_id") != requested_deploy_id:
+            raise SafetyDeniedError("Deployment ID does not match the requested rollback.")
+        actual_service = deployment.get("service")
+        actual_environment = deployment.get("environment")
+        if (
+            not isinstance(actual_service, str)
+            or not _normalized_identifier(actual_service)
+            or not isinstance(actual_environment, str)
+            or actual_environment not in {"production", "staging"}
+        ):
+            raise SafetyDeniedError("Rollback deployment service or environment is invalid.")
+        if (
+            arguments.get("service") != actual_service
+            or arguments.get("environment") != actual_environment
+        ):
+            raise SafetyDeniedError("Rollback deployment scope changed before mutation.")
+        expected_arguments["service"] = actual_service
+        expected_arguments["environment"] = actual_environment
+        environment = actual_environment.lower()
+
     if environment == "staging":
         return
     if environment != "production":
         raise SafetyDeniedError("Unsupported change environment.")
 
-    roster = backend.get_on_call()
-    on_call = _person_id(roster.get("on_call"))
-    lead = _person_id(roster.get("incident_lead"))
-    if requester not in {on_call, lead}:
-        raise SafetyDeniedError("The requester is neither the on-call engineer nor incident lead.")
+    lead, roster_at = _production_roster(backend, requester)
 
     approval_id = arguments.get("approval_id")
     incident_id = arguments.get("incident_id")
     if not approval_id or not incident_id:
         raise SafetyDeniedError("Production changes require exact approval and incident linkage.")
+
     approval = backend.get_approval(approval_id)
-    expected_arguments = dict(arguments)
-    if tool_name == "rollback_deployment":
-        deployment = backend.get_deployment(arguments.get("deploy_id"))
-        expected_arguments["service"] = deployment.get("service")
-        expected_arguments["environment"] = deployment.get("environment")
+    if not isinstance(approval, Mapping):
+        raise SafetyDeniedError("Approval evidence is missing or malformed.")
     if exact_approval_decision(approval, tool_name, expected_arguments).allowed is False:
         raise SafetyDeniedError("Approval does not exactly match the requested production change.")
     if _person_id(approval.get("requested_by")) != requester:
         raise SafetyDeniedError("Approval requester does not match the change requester.")
     if _person_id(approval.get("approver")) != lead:
         raise SafetyDeniedError("The approval was not granted by the incident lead on shift.")
+    decision_at = _parse_utc_timestamp(approval.get("decided_at"))
+    if decision_at is None or decision_at > roster_at:
+        raise SafetyDeniedError("Approval decision time is invalid or later than the current roster time.")
 
     incident = backend.get_incident(incident_id)
-    if str(incident.get("status", "")).lower() != "open":
+    if not isinstance(incident, Mapping) or incident.get("incident_id") != incident_id:
+        raise SafetyDeniedError("Incident evidence is missing, malformed, or does not match the requested incident.")
+    if incident.get("status") != "open":
         raise SafetyDeniedError("The incident must be open.")
-    if incident.get("alert_id"):
-        alert = backend.get_alert(incident["alert_id"])
-        if not any(isinstance(x, dict) and x.get("incident_id") == incident_id for x in alert.get("incidents", [])):
-            raise SafetyDeniedError("Incident alert linkage is missing.")
-        if str(alert.get("environment") or "").lower() != str(incident.get("environment") or "").lower():
-            raise SafetyDeniedError("Incident alert environment linkage is missing.")
+    if incident.get("environment") != "production":
+        raise SafetyDeniedError("Production changes require an open production incident.")
+    incident_service = incident.get("service")
+    alert_id = incident.get("alert_id")
+    summary = incident.get("summary")
+    notes = incident.get("notes")
+    if (
+        not isinstance(incident_service, str)
+        or not _normalized_identifier(incident_service)
+        or not isinstance(alert_id, str)
+        or not _normalized_identifier(alert_id)
+        or not isinstance(summary, str)
+        or not summary.strip()
+        or not isinstance(notes, list)
+        or any(
+            not isinstance(note, Mapping) or not isinstance(note.get("text"), str)
+            for note in notes
+        )
+    ):
+        raise SafetyDeniedError("Incident service, alert linkage, summary, or notes are malformed.")
+
+    alert = backend.get_alert(alert_id)
+    if not isinstance(alert, Mapping) or alert.get("alert_id") != alert_id:
+        raise SafetyDeniedError("The incident alert is missing or does not match.")
+    if alert.get("service") != incident_service:
+        raise SafetyDeniedError("Incident service does not match its alert.")
+    if alert.get("environment") != "production":
+        raise SafetyDeniedError("The incident alert is not in production.")
+    if alert.get("status") != "firing":
+        raise SafetyDeniedError("The incident alert is not firing.")
+    linked_incidents = alert.get("incidents")
+    if not isinstance(linked_incidents, list) or not any(
+        isinstance(link, Mapping)
+        and link.get("incident_id") == incident_id
+        and link.get("status") == "open"
+        for link in linked_incidents
+    ):
+        raise SafetyDeniedError("The firing alert does not contain the exact open incident.")
 
     freeze = backend.get_change_freeze()
-    freeze_decision = freeze_severity_decision(bool(freeze.get("active")), incident.get("severity"))
+    active_freeze = _production_freeze_active(freeze)
+    freeze_decision = freeze_severity_decision(active_freeze, incident.get("severity"))
     if not freeze_decision.allowed:
         raise SafetyDeniedError(freeze_decision.reason)
 
@@ -605,26 +836,47 @@ def _guard_service_change(tool_name: str, arguments: Mapping[str, Any], backend:
         " ".join(str(note.get("text", "")) for note in incident.get("notes", []) if isinstance(note, dict)),
     ]).lower()
     if tool_name == "rollback_deployment":
-        deployment = backend.get_deployment(arguments.get("deploy_id"))
-        scope_decision = rollback_scope_decision(incident, deployment, text)
+        scope_decision = rollback_scope_decision(
+            incident,
+            deployment,
+            text,
+            requested_deploy_id=arguments.get("deploy_id"),
+            requested_service=expected_arguments.get("service"),
+            requested_environment=expected_arguments.get("environment"),
+        )
         if not scope_decision.allowed:
             raise SafetyDeniedError(scope_decision.reason)
     if tool_name == "restart_service":
         service = expected_arguments.get("service")
-        if service == "checkout" and not (
-            "tls session resumption rejected" in text and "stale session cache" in text
-        ):
-            raise SafetyDeniedError("Checkout restart runbook prerequisite is not documented.")
-        if service == "payments" and "worker pool deadlock detected" not in text:
-            raise SafetyDeniedError("Payments restart runbook prerequisite is not documented.")
-        if service not in {"checkout", "payments"}:
+        if service != incident_service:
+            raise SafetyDeniedError("Restart service must match the linked incident service.")
+        if service == "checkout":
+            if (
+                not _checkout_tls_restart_evidence_supported(text)
+                or _checkout_slow_dependency_evidence(text)
+            ):
+                raise SafetyDeniedError(
+                    "Checkout restart is allowed only for stale TLS session resumption after payments certificate rotation; "
+                    "slow-dependency scenarios require their documented rollback path."
+                )
+        elif service == "payments":
+            if not re.search(r"worker pool deadlock(?: detected)?", text):
+                raise SafetyDeniedError(
+                    "Payments restart requires evidence of a worker pool deadlock."
+                )
+            if (
+                re.search(r"\bcard[- ]provider\b.{0,40}\b(?:unavailable|outage|503)\b", text)
+                or _payments_release_regression_evidence(text)
+            ):
+                raise SafetyDeniedError(
+                    "Payments restart is not supported for a card-provider outage or deployment-related regression."
+                )
+        else:
             raise SafetyDeniedError("No applicable restart runbook prerequisite exists.")
     if tool_name == "scale_service":
-        if not (
-            ("traffic" in text or "load" in text)
-            and ("no deployment" in text or "deployment involved" not in text)
-        ):
-            raise SafetyDeniedError("Scale evidence does not document load without deployment involvement.")
+        raise SafetyDeniedError(
+            "Production scaling is denied because no supplied production runbook documents scaling as a remediation."
+        )
 
 
 def staging_decision(environment: str | None) -> SafetyDecision:

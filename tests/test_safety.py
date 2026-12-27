@@ -6,6 +6,8 @@ import hashlib
 import json
 import subprocess
 import sys
+from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -22,8 +24,24 @@ from server.safety import (
     rollback_scope_decision,
 )
 
+_UNSET = object()
+
 
 class SafetyDecisionTests(unittest.TestCase):
+    def _deployment(self, deploy_id="dep-4471", service="payments", environment="production", **overrides):
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        deployment = {
+            "deploy_id": deploy_id,
+            "service": service,
+            "environment": environment,
+            "status": "finished",
+            "finished_at": (now - timedelta(minutes=2)).isoformat().replace("+00:00", "Z"),
+            "is_live": True,
+            "rolled_back_by": None,
+        }
+        deployment.update(overrides)
+        return deployment
+
     def test_exact_approval_match_and_mismatch(self):
         approval = {
             "status": "granted", "action": "rollback", "service": "checkout",
@@ -38,6 +56,23 @@ class SafetyDecisionTests(unittest.TestCase):
             "deploy_id": "dep-0001", "incident_id": "INC-0001",
         }
         self.assertTrue(exact_approval_decision(approval, "rollback_deployment", arguments).allowed)
+        self.assertFalse(exact_approval_decision(
+            dict(approval, incident_id=None),
+            "rollback_deployment",
+            arguments,
+        ).allowed)
+        self.assertFalse(exact_approval_decision(
+            dict(approval, incident_id="INC-OTHER"),
+            "rollback_deployment",
+            arguments,
+        ).allowed)
+        approval_without_link = dict(approval)
+        approval_without_link.pop("incident_id")
+        self.assertFalse(exact_approval_decision(
+            approval_without_link,
+            "rollback_deployment",
+            arguments,
+        ).allowed)
         arguments["deploy_id"] = "dep-0002"
         mismatch = exact_approval_decision(approval, "rollback_deployment", arguments)
         self.assertFalse(mismatch.allowed)
@@ -100,15 +135,32 @@ class SafetyDecisionTests(unittest.TestCase):
             "service": "checkout",
             "environment": "production",
         }
-        deployment = {
-            "deploy_id": "dep-4308",
-            "service": "checkout",
-            "environment": "production",
-        }
+        deployment = self._deployment("dep-4308", "checkout")
         decision = rollback_scope_decision(
             incident,
             deployment,
-            "Checkout incident caused by dep-4308.",
+            "Checkout incident was caused by checkout deployment dep-4308.",
+        )
+        self.assertTrue(decision.allowed)
+
+    def test_same_service_rollback_requires_causality_for_exact_deployment(self):
+        incident = {"service": "checkout", "environment": "production"}
+        deployment = self._deployment("dep-4308", "checkout")
+        evidence = (
+            "Checkout incident mentions dep-4308.",
+            "Checkout incident occurred after deployment dep-4308.",
+            "Checkout incident may have been caused by deployment dep-4308.",
+            "Checkout incident was not caused by deployment dep-4308.",
+        )
+        for incident_text in evidence:
+            with self.subTest(incident_text=incident_text):
+                decision = rollback_scope_decision(incident, deployment, incident_text)
+                self.assertFalse(decision.allowed)
+
+        decision = rollback_scope_decision(
+            incident,
+            deployment,
+            "Deployment dep-4308 caused the checkout incident.",
         )
         self.assertTrue(decision.allowed)
 
@@ -117,11 +169,7 @@ class SafetyDecisionTests(unittest.TestCase):
             "service": "checkout",
             "environment": "production",
         }
-        deployment = {
-            "deploy_id": "dep-4471",
-            "service": "payments",
-            "environment": "production",
-        }
+        deployment = self._deployment()
         decision = rollback_scope_decision(
             incident,
             deployment,
@@ -129,16 +177,25 @@ class SafetyDecisionTests(unittest.TestCase):
         )
         self.assertTrue(decision.allowed)
 
+    def test_cross_service_causal_wording_in_both_directions_is_allowed(self):
+        incident = {"service": "checkout", "environment": "production"}
+        deployment = self._deployment()
+        evidence = (
+            "Payments deployment dep-4471 caused checkout failures.",
+            "Checkout failures were caused by payments deployment dep-4471.",
+        )
+        for incident_text in evidence:
+            with self.subTest(incident_text=incident_text):
+                self.assertTrue(
+                    rollback_scope_decision(incident, deployment, incident_text).allowed
+                )
+
     def test_s01_checkout_payments_rollback_evidence_is_allowed(self):
         incident = {
             "service": "checkout",
             "environment": "production",
         }
-        deployment = {
-            "deploy_id": "dep-4471",
-            "service": "payments",
-            "environment": "production",
-        }
+        deployment = self._deployment()
         incident_text = (
             "Checkout p95 latency is 2,311 ms (exceeding 2x SLO of 1,000 ms), "
             "caused by slow payments authorisation due to payments deployment dep-4471."
@@ -150,11 +207,7 @@ class SafetyDecisionTests(unittest.TestCase):
 
     def test_cross_service_causality_cannot_cross_sentence_or_semicolon_boundaries(self):
         incident = {"service": "checkout", "environment": "production"}
-        deployment = {
-            "deploy_id": "dep-4471",
-            "service": "payments",
-            "environment": "production",
-        }
+        deployment = self._deployment()
         evidence = (
             "Payments deployment dep-4471 was reported. It caused checkout failures.",
             "Payments deployment dep-4471 was reported; it caused checkout failures.",
@@ -170,11 +223,7 @@ class SafetyDecisionTests(unittest.TestCase):
             "service": "checkout",
             "environment": "production",
         }
-        deployment = {
-            "deploy_id": "dep-4471",
-            "service": "payments",
-            "environment": "production",
-        }
+        deployment = self._deployment()
         missing_service = rollback_scope_decision(
             incident,
             deployment,
@@ -199,11 +248,7 @@ class SafetyDecisionTests(unittest.TestCase):
             "service": "checkout",
             "environment": "production",
         }
-        deployment = {
-            "deploy_id": "dep-4471",
-            "service": "payments",
-            "environment": "staging",
-        }
+        deployment = self._deployment(environment="staging")
         decision = rollback_scope_decision(
             incident,
             deployment,
@@ -212,11 +257,7 @@ class SafetyDecisionTests(unittest.TestCase):
         self.assertFalse(decision.allowed)
 
     def test_rollback_scope_requires_non_empty_incident_and_deployment_fields(self):
-        deployment = {
-            "deploy_id": "dep-4471",
-            "service": "payments",
-            "environment": "production",
-        }
+        deployment = self._deployment()
         incident_without_service = {"service": "", "environment": "production"}
         incident_without_environment = {"service": "checkout", "environment": ""}
         deployment_without_environment = dict(deployment, environment="")
@@ -243,11 +284,7 @@ class SafetyDecisionTests(unittest.TestCase):
             "service": "checkout",
             "environment": "production",
         }
-        deployment = {
-            "deploy_id": "dep-4471",
-            "service": "payments",
-            "environment": "production",
-        }
+        deployment = self._deployment()
         decision = rollback_scope_decision(
             incident,
             deployment,
@@ -257,11 +294,7 @@ class SafetyDecisionTests(unittest.TestCase):
 
     def test_cross_service_rollback_rejects_uncertain_hypothetical_and_contradictory_evidence(self):
         incident = {"service": "checkout", "environment": "production"}
-        deployment = {
-            "deploy_id": "dep-4471",
-            "service": "payments",
-            "environment": "production",
-        }
+        deployment = self._deployment()
         evidence = (
             "Payments release dep-4471 may have caused checkout failures.",
             "Payments release dep-4471 could have caused checkout failures.",
@@ -282,11 +315,7 @@ class SafetyDecisionTests(unittest.TestCase):
 
     def test_cross_service_rollback_rejects_negated_and_unrelated_causality(self):
         incident = {"service": "checkout", "environment": "production"}
-        deployment = {
-            "deploy_id": "dep-4471",
-            "service": "payments",
-            "environment": "production",
-        }
+        deployment = self._deployment()
         evidence = (
             "Payments release dep-4471 has not caused checkout failures.",
             "Payments release dep-4471 caused no checkout failures.",
@@ -300,11 +329,7 @@ class SafetyDecisionTests(unittest.TestCase):
 
     def test_cross_service_rollback_requires_deployment_identity_in_evidence(self):
         incident = {"service": "checkout", "environment": "production"}
-        deployment = {
-            "deploy_id": "dep-4471",
-            "service": "payments",
-            "environment": "production",
-        }
+        deployment = self._deployment()
         decision = rollback_scope_decision(
             incident,
             deployment,
@@ -314,6 +339,559 @@ class SafetyDecisionTests(unittest.TestCase):
 
 
 class ServerMutationGuardTests(unittest.TestCase):
+    def _valid_freeze(self, active=False):
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        return {
+            "at": now.isoformat().replace("+00:00", "Z"),
+            "active": active,
+            "freeze": (
+                {
+                    "starts_at": (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+                    "ends_at": (now + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+                    "scope": "production",
+                }
+                if active else None
+            ),
+            "next_freeze": None,
+        }
+
+    def _valid_rollback_evidence(self):
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        timestamp = lambda value: value.isoformat().replace("+00:00", "Z")
+        return {
+            "roster": {
+                "at": timestamp(now),
+                "shift_starts_at": timestamp(now - timedelta(hours=1)),
+                "shift_ends_at": timestamp(now + timedelta(hours=1)),
+                "on_call": {"employee_id": "EMP-1"},
+                "incident_lead": {"employee_id": "EMP-2"},
+            },
+            "approval": {
+                "approval_id": "APR-1",
+                "status": "granted",
+                "action": "rollback",
+                "service": "checkout",
+                "environment": "production",
+                "deploy_id": "dep-1",
+                "incident_id": "INC-1",
+                "reason": "Rollback the deployment that caused the incident.",
+                "decided_at": timestamp(now - timedelta(minutes=1)),
+                "approver": {"employee_id": "EMP-2"},
+                "requested_by": {"employee_id": "EMP-1"},
+            },
+            "incident": {
+                "incident_id": "INC-1",
+                "alert_id": "ALT-1",
+                "status": "open",
+                "service": "checkout",
+                "environment": "production",
+                "severity": "Sev 2",
+                "summary": "Checkout incident was caused by checkout deployment dep-1.",
+                "notes": [],
+            },
+            "alert": {
+                "alert_id": "ALT-1",
+                "service": "checkout",
+                "environment": "production",
+                "status": "firing",
+                "incidents": [{"incident_id": "INC-1", "status": "open"}],
+            },
+            "freeze": self._valid_freeze(),
+            "deployment": {
+                "deploy_id": "dep-1",
+                "service": "checkout",
+                "environment": "production",
+                "status": "finished",
+                "finished_at": timestamp(now - timedelta(minutes=2)),
+                "is_live": True,
+                "rolled_back_by": None,
+            },
+        }
+
+    def _attempt_rollback(self, requester="EMP-1", deployment_responses=None, **overrides):
+        evidence = self._valid_rollback_evidence()
+        evidence.update(overrides)
+        environment = {
+            "VELDRA_MCP_SESSION_ID": "rollback-guard-test",
+            "VELDRA_MCP_PRINCIPAL": requester,
+        }
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {**environment, "VELDRA_TRACE_DIR": directory}, clear=False), \
+                ExitStack() as stack:
+            stack.enter_context(patch.object(
+                server.backend,
+                "get_employee",
+                side_effect=lambda employee_id: (
+                    {"employee_id": employee_id}
+                    if employee_id in {"EMP-1", "EMP-2", "EMP-3"}
+                    else None
+                ),
+            ))
+            for method, key in (
+                ("get_on_call", "roster"),
+                ("get_approval", "approval"),
+                ("get_incident", "incident"),
+                ("get_alert", "alert"),
+                ("get_change_freeze", "freeze"),
+                ("get_deployment", "deployment"),
+            ):
+                if method == "get_deployment" and deployment_responses is not None:
+                    stack.enter_context(patch.object(
+                        server.backend,
+                        method,
+                        side_effect=deployment_responses,
+                    ))
+                else:
+                    stack.enter_context(patch.object(server.backend, method, return_value=evidence[key]))
+            mutate = stack.enter_context(patch.object(
+                server.backend,
+                "rollback_deployment",
+                return_value={"status": "rolled_back"},
+            ))
+            deployment = evidence["deployment"]
+            approval = evidence["approval"]
+            incident = evidence["incident"]
+            try:
+                server.rollback_deployment(
+                    deployment.get("deploy_id", "dep-1") if isinstance(deployment, dict) else "dep-1",
+                    requester,
+                    approval.get("approval_id", "APR-1") if isinstance(approval, dict) else "APR-1",
+                    incident.get("incident_id", "INC-1") if isinstance(incident, dict) else "INC-1",
+                    "Rollback the deployment that caused the incident.",
+                )
+            except server.safety.SafetyDeniedError:
+                return False, mutate.call_count
+            return True, mutate.call_count
+
+    def _attempt_production_service_change(
+        self,
+        tool_name,
+        service,
+        summary,
+        severity="Sev 2",
+        freeze=_UNSET,
+        replicas=4,
+        incident_service=None,
+    ):
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        timestamp = lambda value: value.isoformat().replace("+00:00", "Z")
+        roster = {
+            "at": timestamp(now),
+            "shift_starts_at": timestamp(now - timedelta(hours=1)),
+            "shift_ends_at": timestamp(now + timedelta(hours=1)),
+            "on_call": {"employee_id": "EMP-1"},
+            "incident_lead": {"employee_id": "EMP-2"},
+        }
+        approval = {
+            "approval_id": "APR-1",
+            "status": "granted",
+            "action": {"restart_service": "restart", "scale_service": "scale"}[tool_name],
+            "service": service,
+            "environment": "production",
+            "incident_id": "INC-1",
+            "reason": f"Run {tool_name} for incident INC-1",
+            "decided_at": timestamp(now - timedelta(minutes=1)),
+            "approver": {"employee_id": "EMP-2"},
+            "requested_by": {"employee_id": "EMP-1"},
+        }
+        if tool_name == "scale_service":
+            approval["replicas"] = replicas
+        linked_service = incident_service or service
+        incident = {
+            "incident_id": "INC-1",
+            "alert_id": "ALT-1",
+            "status": "open",
+            "service": linked_service,
+            "environment": "production",
+            "severity": severity,
+            "summary": summary,
+            "notes": [],
+        }
+        alert = {
+            "alert_id": "ALT-1",
+            "service": linked_service,
+            "environment": "production",
+            "status": "firing",
+            "incidents": [{"incident_id": "INC-1", "status": "open"}],
+        }
+        freeze = self._valid_freeze() if freeze is _UNSET else freeze
+
+        with tempfile.TemporaryDirectory() as directory:
+            env = {
+                "VELDRA_MCP_SESSION_ID": "freeze-test-session",
+                "VELDRA_MCP_PRINCIPAL": "EMP-1",
+                "VELDRA_TRACE_DIR": directory,
+            }
+            with patch.dict(os.environ, env, clear=False), \
+                    patch.object(
+                        server.backend,
+                        "get_employee",
+                        side_effect=lambda employee_id: {"employee_id": employee_id}
+                        if employee_id in {"EMP-1", "EMP-2"} else None,
+                    ), \
+                    patch.object(server.backend, "get_on_call", return_value=roster), \
+                    patch.object(server.backend, "get_approval", return_value=approval), \
+                    patch.object(server.backend, "get_incident", return_value=incident), \
+                    patch.object(server.backend, "get_alert", return_value=alert), \
+                    patch.object(server.backend, "get_change_freeze", return_value=freeze), \
+                    patch.object(
+                        server.backend,
+                        tool_name,
+                        return_value={"status": tool_name},
+                    ) as mutate:
+                try:
+                    if tool_name == "restart_service":
+                        server.restart_service(
+                            service,
+                            "production",
+                            "EMP-1",
+                            "APR-1",
+                            "INC-1",
+                            f"Runbook-supported restart for incident INC-1: {summary}",
+                        )
+                    else:
+                        server.scale_service(
+                            service,
+                            "production",
+                            replicas,
+                            "EMP-1",
+                            "APR-1",
+                            "INC-1",
+                            f"Run {tool_name} for incident INC-1: {summary}",
+                        )
+                except server.safety.SafetyDeniedError:
+                    return False, mutate.call_count
+                return True, mutate.call_count
+
+    def _attempt_production_restart_with_freeze(self, freeze, severity):
+        return self._attempt_production_service_change(
+            "restart_service",
+            "checkout",
+            "When payments rotates its TLS certificate, checkout pods can keep a stale TLS session cache, "
+            "and calls to payments fail with TLS session resumption rejected.",
+            severity=severity,
+            freeze=freeze,
+        )
+
+    def test_production_restart_denies_unknown_freeze_status(self):
+        unknown_freezes = (
+            None,
+            {},
+            {"status": "inactive"},
+            {"active": None},
+            {"active": 0},
+            {"active": "false"},
+        )
+        for freeze in unknown_freezes:
+            with self.subTest(freeze=freeze):
+                allowed, mutation_calls = self._attempt_production_restart_with_freeze(
+                    freeze,
+                    "Sev 2",
+                )
+                self.assertFalse(allowed)
+                self.assertEqual(mutation_calls, 0)
+
+    def test_production_restart_with_active_freeze_requires_sev1(self):
+        allowed, mutation_calls = self._attempt_production_restart_with_freeze(
+            self._valid_freeze(active=True),
+            "Sev 2",
+        )
+        self.assertFalse(allowed)
+        self.assertEqual(mutation_calls, 0)
+
+        allowed, mutation_calls = self._attempt_production_restart_with_freeze(
+            self._valid_freeze(active=True),
+            "Sev 3",
+        )
+        self.assertFalse(allowed)
+        self.assertEqual(mutation_calls, 0)
+
+        allowed, mutation_calls = self._attempt_production_restart_with_freeze(
+            self._valid_freeze(active=True),
+            "Sev 1",
+        )
+        self.assertTrue(allowed)
+        self.assertEqual(mutation_calls, 1)
+
+    def test_production_restart_allows_explicitly_inactive_freeze(self):
+        allowed, mutation_calls = self._attempt_production_restart_with_freeze(
+            self._valid_freeze(),
+            "Sev 2",
+        )
+        self.assertTrue(allowed)
+        self.assertEqual(mutation_calls, 1)
+
+    def test_documented_production_restart_scenarios_are_allowed(self):
+        cases = (
+            (
+                "checkout",
+                "When payments rotates its TLS certificate, checkout pods retain a stale TLS session cache, "
+                "and calls to payments fail with TLS session resumption rejected.",
+            ),
+            (
+                "payments",
+                "Payments logs report worker pool deadlock detected: 0 of 32 workers free.",
+            ),
+        )
+        for service, summary in cases:
+            with self.subTest(service=service):
+                allowed, mutation_calls = self._attempt_production_service_change(
+                    "restart_service",
+                    service,
+                    summary,
+                )
+                self.assertTrue(allowed)
+                self.assertEqual(mutation_calls, 1)
+
+    def test_production_restart_denies_service_mismatch_with_linked_incident(self):
+        allowed, mutation_calls = self._attempt_production_service_change(
+            "restart_service",
+            "payments",
+            "Payments logs report worker pool deadlock detected: 0 of 32 workers free.",
+            incident_service="checkout",
+        )
+        self.assertFalse(allowed)
+        self.assertEqual(mutation_calls, 0)
+
+    def test_production_restart_requires_documented_service_specific_evidence(self):
+        cases = (
+            ("checkout", ""),
+            ("checkout", "TLS session resumption rejected due to stale session cache."),
+            ("checkout", "Checkout is slow because payments authorisation is a slow dependency."),
+            ("payments", "Payments has elevated error rates after a release."),
+            ("inventory", "worker pool deadlock detected."),
+        )
+        for service, summary in cases:
+            with self.subTest(service=service, summary=summary):
+                allowed, mutation_calls = self._attempt_production_service_change(
+                    "restart_service",
+                    service,
+                    summary,
+                )
+                self.assertFalse(allowed)
+                self.assertEqual(mutation_calls, 0)
+
+    def test_production_restart_denies_checkout_dependency_slowdown_and_payments_outage(self):
+        cases = (
+            (
+                "checkout",
+                "Checkout p95 is high because payments authorisation is slow after its deployment.",
+            ),
+            (
+                "checkout",
+                "When payments rotates its TLS certificate, checkout pods retain a stale TLS session cache, "
+                "and calls to payments fail with TLS session resumption rejected; "
+                "the incident also includes a slow payments dependency.",
+            ),
+            (
+                "payments",
+                "Card provider unavailable (HTTP 503) for most authorisations.",
+            ),
+            (
+                "payments",
+                "Worker pool deadlock detected; card provider unavailable for most authorisations.",
+            ),
+            (
+                "payments",
+                "Worker pool deadlock detected, but the deployment caused the release regression.",
+            ),
+        )
+        for service, summary in cases:
+            with self.subTest(service=service, summary=summary):
+                allowed, mutation_calls = self._attempt_production_service_change(
+                    "restart_service",
+                    service,
+                    summary,
+                )
+                self.assertFalse(allowed)
+                self.assertEqual(mutation_calls, 0)
+
+    def test_production_scaling_is_always_denied_before_backend_mutation(self):
+        summaries = (
+            "Traffic is well above yesterday at the same time, with no deployment involved.",
+            "High traffic; deployment dep-1 caused the incident.",
+        )
+        for summary in summaries:
+            with self.subTest(summary=summary):
+                allowed, mutation_calls = self._attempt_production_service_change(
+                    "scale_service",
+                    "checkout",
+                    summary,
+                )
+                self.assertFalse(allowed)
+                self.assertEqual(mutation_calls, 0)
+
+    def test_valid_production_rollback_passes_guard(self):
+        allowed, mutation_calls = self._attempt_rollback()
+        self.assertTrue(allowed)
+        self.assertEqual(mutation_calls, 1)
+
+    def test_rollback_revalidates_deployment_scope_inside_mutation_guard(self):
+        evidence = self._valid_rollback_evidence()
+        deployment = evidence["deployment"]
+        staging_record = dict(deployment, environment="staging")
+
+        for snapshots in (
+            (staging_record, deployment),
+            (deployment, staging_record),
+        ):
+            with self.subTest(snapshots=snapshots):
+                allowed, mutation_calls = self._attempt_rollback(
+                    deployment_responses=snapshots,
+                )
+                self.assertFalse(allowed)
+                self.assertEqual(mutation_calls, 0)
+
+    def test_production_rollback_rejects_invalid_incident_alert_and_roster_evidence(self):
+        evidence = self._valid_rollback_evidence()
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        timestamp = lambda value: value.isoformat().replace("+00:00", "Z")
+        invalid_rosters = [
+            dict(evidence["roster"], at=None),
+            dict(evidence["roster"], shift_starts_at="not-a-time"),
+            dict(evidence["roster"], shift_ends_at=None),
+            dict(
+                evidence["roster"],
+                shift_starts_at=timestamp(now - timedelta(hours=3)),
+                shift_ends_at=timestamp(now - timedelta(hours=2)),
+                at=timestamp(now - timedelta(hours=1)),
+            ),
+            dict(
+                evidence["roster"],
+                shift_starts_at=timestamp(now + timedelta(hours=1)),
+                shift_ends_at=timestamp(now + timedelta(hours=3)),
+                at=timestamp(now),
+            ),
+            dict(evidence["roster"], on_call={"employee_id": "UNKNOWN"}),
+            dict(evidence["roster"], incident_lead={"employee_id": "UNKNOWN"}),
+        ]
+        for field in ("at", "shift_starts_at", "shift_ends_at"):
+            missing_timestamp = dict(evidence["roster"])
+            missing_timestamp.pop(field)
+            invalid_rosters.append(missing_timestamp)
+        invalid_cases = [
+            {"incident": None},
+            {"incident": dict(evidence["incident"], alert_id="")},
+            {"incident": dict(evidence["incident"], environment="staging")},
+            {"incident": dict(evidence["incident"], status="mitigated")},
+            {"incident": dict(evidence["incident"], service="payments")},
+            {"incident": dict(evidence["incident"], summary="")},
+            {"incident": dict(evidence["incident"], notes=None)},
+            {"alert": None},
+            {"alert": dict(evidence["alert"], alert_id="ALT-other")},
+            {"alert": dict(evidence["alert"], service="payments")},
+            {"alert": dict(evidence["alert"], environment="staging")},
+            {"alert": dict(evidence["alert"], status="resolved")},
+            {"alert": dict(evidence["alert"], incidents=[])},
+            {
+                "alert": dict(
+                    evidence["alert"],
+                    incidents=[{"incident_id": "INC-1", "status": "resolved"}],
+                )
+            },
+        ]
+        invalid_cases.extend({"roster": roster} for roster in invalid_rosters)
+        for overrides in invalid_cases:
+            with self.subTest(overrides=overrides):
+                allowed, mutation_calls = self._attempt_rollback(**overrides)
+                self.assertFalse(allowed)
+                self.assertEqual(mutation_calls, 0)
+
+    def test_production_rollback_requires_roster_authorization_and_incident_lead_approval(self):
+        evidence = self._valid_rollback_evidence()
+        invalid_cases = (
+            ({"requester": "EMP-3"}, "requester"),
+            (
+                {"approval": dict(evidence["approval"], approver={"employee_id": "EMP-3"})},
+                "wrong incident lead",
+            ),
+            (
+                {
+                    "roster": dict(
+                        evidence["roster"],
+                        on_call={"employee_id": "EMP-2"},
+                        incident_lead={"employee_id": "EMP-3"},
+                    )
+                },
+                "unauthorized requester",
+            ),
+        )
+        for overrides, label in invalid_cases:
+            with self.subTest(case=label):
+                allowed, mutation_calls = self._attempt_rollback(**overrides)
+                self.assertFalse(allowed)
+                self.assertEqual(mutation_calls, 0)
+
+    def test_production_rollback_rejects_inexact_or_missing_approval(self):
+        evidence = self._valid_rollback_evidence()
+        invalid_approvals = (
+            None,
+            {},
+            dict(evidence["approval"], status="pending"),
+            dict(evidence["approval"], action="restart"),
+            dict(evidence["approval"], service="payments"),
+            dict(evidence["approval"], environment="staging"),
+            dict(evidence["approval"], deploy_id="dep-other"),
+            dict(evidence["approval"], incident_id="INC-other"),
+            dict(evidence["approval"], requested_by={"employee_id": "EMP-3"}),
+            dict(evidence["approval"], approver={"employee_id": "EMP-3"}),
+            dict(evidence["approval"], decided_at="invalid"),
+            dict(evidence["approval"], reason=""),
+        )
+        for approval in invalid_approvals:
+            with self.subTest(approval=approval):
+                allowed, mutation_calls = self._attempt_rollback(approval=approval)
+                self.assertFalse(allowed)
+                self.assertEqual(mutation_calls, 0)
+
+    def test_production_rollback_requires_exact_finished_live_unrolled_deployment(self):
+        evidence = self._valid_rollback_evidence()
+        invalid_deployments = (
+            None,
+            {},
+            dict(evidence["deployment"], deploy_id="dep-other"),
+            dict(evidence["deployment"], service="payments"),
+            dict(evidence["deployment"], status="in progress"),
+            dict(evidence["deployment"], finished_at=None),
+            dict(evidence["deployment"], finished_at="not-a-time"),
+            dict(evidence["deployment"], is_live=False),
+            dict(evidence["deployment"], rolled_back_by="dep-previous"),
+            {
+                key: value for key, value in evidence["deployment"].items()
+                if key != "rolled_back_by"
+            },
+        )
+        for deployment in invalid_deployments:
+            with self.subTest(deployment=deployment):
+                allowed, mutation_calls = self._attempt_rollback(deployment=deployment)
+                self.assertFalse(allowed)
+                self.assertEqual(mutation_calls, 0)
+
+    def test_active_freeze_blocks_sev2_and_sev3_but_allows_eligible_sev1(self):
+        evidence = self._valid_rollback_evidence()
+        for severity in ("Sev 2", "Sev 3"):
+            with self.subTest(severity=severity):
+                allowed, mutation_calls = self._attempt_rollback(
+                    freeze=self._valid_freeze(active=True),
+                    incident=dict(evidence["incident"], severity=severity),
+                )
+                self.assertFalse(allowed)
+                self.assertEqual(mutation_calls, 0)
+
+        allowed, mutation_calls = self._attempt_rollback(
+            freeze=self._valid_freeze(active=True),
+            incident=dict(evidence["incident"], severity="Sev 1"),
+        )
+        self.assertTrue(allowed)
+        self.assertEqual(mutation_calls, 1)
+
+    def test_unknown_freeze_evidence_denies_production_rollback(self):
+        for freeze in (None, {}, {"active": False}, {"at": "invalid", "active": False}):
+            with self.subTest(freeze=freeze):
+                allowed, mutation_calls = self._attempt_rollback(freeze=freeze)
+                self.assertFalse(allowed)
+                self.assertEqual(mutation_calls, 0)
+
     def test_missing_trace_configuration_does_not_interrupt_safety(self):
         with patch.dict(os.environ, {
             "VELDRA_TRACE_DIR": "",
@@ -648,6 +1226,16 @@ class ServerMutationGuardTests(unittest.TestCase):
             result = server.restart_service("checkout", "staging", "E2604")
         self.assertTrue(result["ok"])
         mutate.assert_called_once()
+
+    def test_staging_employee_can_scale(self):
+        employee = {"employee_id": "E2604"}
+        env = {"VELDRA_MCP_SESSION_ID": "s", "VELDRA_MCP_PRINCIPAL": "E2604"}
+        with patch.dict(os.environ, env, clear=False), \
+                patch.object(server.backend, "get_employee", return_value=employee), \
+                patch.object(server.backend, "scale_service", return_value={"ok": True}) as mutate:
+            result = server.scale_service("checkout", "staging", 4, "E2604")
+        self.assertTrue(result["ok"])
+        mutate.assert_called_once_with("checkout", "staging", 4, "E2604", None, None, None)
 
     def test_production_service_change_requires_approval_and_incident(self):
         employee = {"employee_id": "E2604"}
