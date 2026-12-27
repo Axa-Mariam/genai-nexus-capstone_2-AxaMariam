@@ -2,11 +2,7 @@
 
 ## Source status
 
-This reference describes `data/backend.py`, which was inspected completely.
-`data/README.md` was requested but is absent from the workspace.
-A pack README is present at the repository root ([README.md](/C:/Capstone_2/README.md)), not at
-`data/README.md`; it was also inspected and supplies the unpacking, environment, function, and scoring
-context. No claims are attributed to a file at the requested missing path.
+This reference describes the supplied `data/backend.py`, based on the source and the pack instructions in the repository-root [README.md](README.md). The backend, source database, tasks, and scoring script are treated as read-only.
 
 ## Backend model
 
